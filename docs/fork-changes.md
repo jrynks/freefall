@@ -180,6 +180,39 @@ the pre-fork audit and its GO decision are in
    available`-class errors. A logout/login (fresh KWin) is the expected
    fix; all three services are enabled and come back by themselves.
 
+9. **Local voice I/O in the chat window** — user: "anything we say should be
+   transcribed into the chat with whispr, the response should be read back
+   via kokoro". Both engines run on this computer; neither needs an app
+   session, so voice works even while the screen session is down.
+   - `src/freefall/server/voice.py` (new): Fantum's voice helper. STT is
+     `freefall.audio.local_speech` with the `whisper:small` spec (user
+     picked Whisper; `FANTUM_STT_SPEC` swaps it). TTS is `kokoro-onnx`
+     (installed into the brain venv with uv; `espeakng-loader` provides the
+     phonemizer, so no system espeak-ng), with the two Kokoro model files
+     pinned by SHA-256 and downloaded once into the models root.
+     `serve()` preloads both engines in the background.
+   - `src/freefall/server/__init__.py`: the `/v1/chat` surface gains two
+     answers that skip the offline rule — a **binary frame** is one
+     utterance (16 kHz mono s16le PCM) transcribed with Whisper and
+     answered `{"value": {"transcript": ...}}`, and `{"op": "speak",
+     "text": ...}` is answered `{"value": {"wav": <base64>, "rate": ...}}`.
+     Both run in `asyncio.to_thread` so inference never blocks the loop;
+     `VoiceError` messages reach the window verbatim. Test:
+     `tests/test_server.py::test_chat_endpoint_transcribes_and_speaks_without_a_session`.
+   - `deploy/fantum-chat.py`: a 🎙 push-to-talk button (click to start, click
+     to stop) records the microphone through GStreamer (`pulsesrc` →
+     16 kHz mono → appsink); on stop the PCM goes to the brain as one
+     binary frame, the transcript lands in the chat as the user's message
+     and is sent straight on as a task. Every Fantum reply's readable text
+     (said[], Q&A answers, plain strings, errors) goes back as `speak` and
+     the returned wav plays through GStreamer `playbin`; the 🔊 header
+     button mutes the readback (default on). Recording and playback use
+     the page↔GTK `fantum` script-message bridge; playback needs no user
+     gesture because GStreamer, not WebKit, makes the sound.
+   - `deploy/setup-voice.sh` (new): the one-time network setup (uv install
+     of kokoro-onnx, `whisper:small`, the Kokoro model files). Already run
+     on this machine; models live in `~/.freefall/models`.
+
 ## Not changed yet (plan milestones ahead)
 
 - Phase 3 remainder: RemoteDesktop drive-mode input on the real session

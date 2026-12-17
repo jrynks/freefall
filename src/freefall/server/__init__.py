@@ -7,6 +7,7 @@ user profile's ACLs, and every request must carry that token.
 """
 
 import asyncio
+import base64
 import functools
 import hashlib
 import hmac
@@ -210,25 +211,43 @@ class Hub:
         {"error": ...}, or {"offline": true} while no app session holds the
         screen (the resident capture client is down). Same one-session rule
         as the MCP control socket: tasks go to the app that holds the screen.
+        Two exceptions need no app session and are answered regardless:
+        a binary frame is one utterance (16-bit mono PCM) transcribed by
+        Whisper, answered {"value": {"transcript": ...}}; and
+        {"op": "speak", "text": ...} is synthesized by Kokoro, answered
+        {"value": {"wav": <base64>, "rate": ...}}. Both run in a thread so
+        the model inference never blocks this loop.
         Loopback-only, like every other surface of this server."""
+        from . import voice
+
         async for raw in ws:
             try:
                 if not isinstance(raw, str):
-                    raise ValueError("expected a JSON object")
-                req = json.loads(raw)
-                if not isinstance(req, dict):
-                    raise ValueError("expected a JSON object")
-                req = dict(req)
-                op = req.pop("op", None)
-                if op not in self.CHAT_OPS:
-                    raise ValueError(f"unknown operation: {op}")
-                if not self.sessions:
-                    result = {"offline": True}
-                elif len(self.sessions) > 1:
-                    result = {"error": "connect only one app for chat control"}
+                    text = await asyncio.to_thread(voice.transcribe, bytes(raw))
+                    result = {"value": {"transcript": text}}
                 else:
-                    result = {"value": await next(iter(self.sessions)).call(op, **req)}
+                    req = json.loads(raw)
+                    if not isinstance(req, dict):
+                        raise ValueError("expected a JSON object")
+                    req = dict(req)
+                    op = req.pop("op", None)
+                    if op == "speak":
+                        text = str(req.get("text") or "").strip()
+                        if not text:
+                            raise ValueError("speak needs text")
+                        wav, rate = await asyncio.to_thread(voice.speak, text)
+                        result = {"value": {"wav": base64.b64encode(wav).decode("ascii"), "rate": rate}}
+                    elif op not in self.CHAT_OPS:
+                        raise ValueError(f"unknown operation: {op}")
+                    elif not self.sessions:
+                        result = {"offline": True}
+                    elif len(self.sessions) > 1:
+                        result = {"error": "connect only one app for chat control"}
+                    else:
+                        result = {"value": await next(iter(self.sessions)).call(op, **req)}
             except ValueError as exc:
+                result = {"error": str(exc)}
+            except voice.VoiceError as exc:
                 result = {"error": str(exc)}
             except Exception:
                 result = {"error": "chat request failed"}
@@ -343,6 +362,15 @@ CHAT_PAGE_ORIGIN = "http://fantum.local"  # the chat window's page origin
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
+    # Warm Whisper and Kokoro in the background so the chat window's first
+    # utterance and first spoken reply are fast. Failures are silent: the
+    # chat surface reports voice problems per request when it needs them.
+    from . import voice
+
+    try:
+        voice.preload()
+    except Exception:
+        pass
     # Origins: the app clients send none (None in the list allows that). The
     # Fantum chat window is a WebKit page loading deploy/fantum-chat.py's
     # HTML under this origin, and always sends one, so it is the one page
