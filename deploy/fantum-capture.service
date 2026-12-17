@@ -1,0 +1,31 @@
+# Fantum: the resident screen capture for the LM Studio chat UX.
+# `freefall-linux --keep` holds one app session open: a frame about once a
+# second flows to the brain, and tasks handed to the brain (from the `freefall
+# mcp` server inside LM Studio, or `scripts/fantum`) run against real
+# Wayland frames. Without this, the brain's local fallback captures a flat
+# black XWayland frame on KDE Wayland.
+# Install:
+#   cargo build --release -p freefall-linux --features pipewire   (in clients/)
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/fantum-capture.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fantum-capture.service
+# The first start opens the portal's screen-share dialog once (KDE asks per
+# launch unless the portal offers "always allow"); --yes skips the terminal
+# consent question, which a service has no terminal for.
+# Needs the desktop session environment (WAYLAND_DISPLAY, DBUS): the systemd
+# user manager inherits it from the KDE session.
+[Unit]
+Description=Fantum resident capture (freefall-linux --keep)
+Documentation=file:///home/jrynx/Documents/GitHub/Fantum/freefall/docs/fork-changes.md
+After=fantum-brain.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/jrynx/Documents/GitHub/Fantum/freefall
+ExecStart=/home/jrynx/Documents/GitHub/Fantum/freefall/clients/target/release/freefall-linux --keep --brain ws://127.0.0.1:18767/v1/session --max-width 1280 --yes
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -3,6 +3,7 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--keep]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -30,6 +31,11 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Stay resident after connecting (and after the first task, when
+    /// `--text` names one): frames keep flowing and the brain may hand the
+    /// session further tasks at any time. The always-on deployment uses it
+    /// so an LM Studio chat (through the MCP server) can drive the session.
+    pub keep: bool,
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
@@ -43,6 +49,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        keep: false,
         yes: false,
     };
     let mut it = args.iter();
@@ -54,6 +61,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--keep" => a.keep = true,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => return Err(USAGE.into()),
@@ -82,7 +90,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--keep] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -205,8 +213,9 @@ pub fn run_with_output(
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
-    // Don't submit a task the client would abandon at once.
-    if a.text.is_some() && a.seconds == 0 {
+    // Don't submit a task the client would abandon at once. A keep run with
+    // `--seconds 0` is the exception: it waits out the first task with no cap.
+    if a.text.is_some() && a.seconds == 0 && !a.keep {
         return Err(TASK_TIMEOUT.into());
     }
     let mut cfg = ClientConfig::new(client_name);
@@ -247,10 +256,16 @@ pub fn run_with_output(
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
-    // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
-        output(NO_SCREEN_SENT.into());
-        return Ok(());
+    // Wayland, the screen-share dialog) is even opened. `--keep` is the
+    // exception: it stays resident with frames flowing so the brain can hand
+    // it tasks later, with or without a first task.
+    let text = match &a.text {
+        Some(text) => Some(text.as_str()),
+        None if a.keep => None,
+        None => {
+            output(NO_SCREEN_SENT.into());
+            return Ok(());
+        }
     };
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
@@ -268,9 +283,17 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
+    let Some(text) = text else {
+        return keep_loop(&mut c, &mut output);
+    };
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let budget = if a.keep {
+        Duration::from_secs(a.seconds.max(KEEP_TASK_WAIT))
+    } else {
+        Duration::from_secs(a.seconds)
+    };
+    let outcome = wait_for_task(&mut c, budget, || start.elapsed());
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -300,7 +323,53 @@ pub fn run_with_output(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
+    if a.keep {
+        return keep_loop(&mut c, &mut output);
+    }
     outcome
+}
+
+/// How long a keep run's first task waits when `--seconds` is 0. Only
+/// `budget.saturating_sub(elapsed)` is ever added to, so a huge budget never
+/// overflows an `Instant`.
+const KEEP_TASK_WAIT: u64 = 10 * 365 * 24 * 3600;
+
+/// Stay connected after the first task: pump brain events, send a frame about
+/// once a second, and report task states, results and log lines as they come,
+/// so the brain (an MCP server, a systemd service) can hand the session new
+/// tasks at any time. Ends when the transport closes or the user stops with
+/// Esc twice.
+fn keep_loop<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) -> Result<(), String> {
+    let mut last_frame = Instant::now();
+    let mut last_task = String::new();
+    output("keeping the session open: frames flow and tasks may arrive at any time".to_string());
+    loop {
+        c.poll_user()?;
+        if c.stopped() {
+            output("stopped: Esc pressed twice".to_string());
+            return Ok(());
+        }
+        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(50))? {
+            let state = format!("{} {}", t.task_id, t.state);
+            if state != last_task {
+                output(format!("task {state}"));
+                last_task = state;
+            }
+        }
+        for r in c.results.drain(..) {
+            output(format!("{} ok={} {}", r.cmd_id, r.ok, r.error.as_deref().unwrap_or_default()));
+        }
+        for s in c.said.drain(..) {
+            output(format!("say: {s}"));
+        }
+        for line in log_lines("log", c.log.drain(..)) {
+            output(line);
+        }
+        if last_frame.elapsed() >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = Instant::now();
+        }
+    }
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -664,6 +733,48 @@ mod tests {
     fn yes_is_a_flag() {
         assert!(parse_args(&s(&["--yes"])).unwrap().yes);
         assert!(!parse_args(&s(&[])).unwrap().yes);
+    }
+
+    #[test]
+    fn keep_is_a_flag_and_lifts_the_zero_seconds_cap() {
+        assert!(parse_args(&s(&["--keep"])).unwrap().keep);
+        assert!(!parse_args(&s(&[])).unwrap().keep);
+        // --keep with --text and --seconds 0 waits out the first task; a bare
+        // run with those arguments is the TASK_TIMEOUT refusal.
+        assert!(parse_args(&s(&["--text", "hi", "--seconds", "0", "--keep"])).unwrap().keep);
+    }
+
+    #[test]
+    fn keep_loop_reports_task_states_and_ends_when_the_brain_closes() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let task = json!({"task_id": 7, "state": "active", "title": "t"});
+        brain
+            .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task))
+            .unwrap();
+        // The brain going away ends the keep run with its error.
+        drop(brain);
+        let mut out = Vec::new();
+        let outcome = keep_loop(&mut c, &mut |l| out.push(l));
+        assert!(outcome.is_err(), "{out:?}");
+        assert!(
+            out.iter().any(|l| l == "task 7 active"),
+            "the task state change is reported: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|l| l.starts_with("keeping the session open")),
+            "{out:?}"
+        );
     }
 
     #[test]

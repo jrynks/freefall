@@ -110,6 +110,40 @@ the pre-fork audit and its GO decision are in
    Between tasks nothing is watched (frames flow only during a task):
    "always ready", not "continuously observing".
 
+6. **`--keep`: a resident capture client, and the LM Studio chat UX** —
+   the always-on direction the user chose ("lets just make Fantum always
+   on", "yes, into lm studio"):
+   - `clients/core/src/runner.rs`: new `--keep` flag. After connecting (and
+     after the first task, when `--text` names one) the client stays
+     resident: a frame about once a second keeps flowing, task states,
+     command results and log lines print as they come, and the brain can
+     hand the session further tasks at any time (MCP `run_task` etc.).
+     `--seconds 0` with `--keep` waits out the first task with no cap.
+     `clients/linux/src/lib.rs`: `--keep` without `--text` builds the real
+     (portal) backends instead of the fakes a bare connection check uses.
+     Tests: `--keep` parsing, and the keep loop reporting a task state and
+     ending when the brain closes.
+   - `deploy/fantum-capture.service` (systemd user service, enabled):
+     `freefall-linux --keep --brain ws://127.0.0.1:18767/v1/session
+     --max-width 1280 --yes`, `Restart=on-failure`. The resident session
+     gives the brain's control socket a client with real Wayland frames —
+     without it the brain's local fallback captures a flat black XWayland
+     frame on KDE Wayland. `--yes` because a service has no terminal for
+     the consent question; the portal share dialog is the remaining
+     consent.
+   - LM Studio MCP registration (`~/.lmstudio/mcp.json`, backup
+     `mcp.json.fantum.bak`): a `fantum` stdio server
+     (`.venv/bin/python -m freefall.cli mcp`, `FREEFALL_PORT=18767`,
+     `FREEFALL_OFFLINE=1`). Verified standalone: `freefall_observe`
+     returns a real JPEG from the resident session. The chat UX is the
+     freefall tools inside an LM Studio conversation (`freefall_observe`,
+     `freefall_run_task`, `freefall_act`, …).
+   - Machine note: a stale `xdg-desktop-portal-kde` (old binary after a
+     system update, same family as the 10:01 portal crash) silently never
+     answers ScreenCast `Start`; killing the portal-kde processes and
+     letting D-Bus reactivate a fresh one fixed it. If `Start` times out
+     after an update, restart the portal backends first.
+
 ## Not changed yet (plan milestones ahead)
 
 - Phase 3 remainder: RemoteDesktop drive-mode input on the real session
