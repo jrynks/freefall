@@ -151,12 +151,14 @@ def ws_proxy(url: str) -> bool | None:
     return None if _is_loopback(urlsplit(url).hostname) else True
 
 
-def check_base_url(vendor: str, url: str) -> None:
+def check_base_url(vendor: str, url: str, offline: bool = False) -> None:
     """Raise ValueError for a provider URL that would leak keys or screenshots.
 
     Keys and frames go to this URL. Credentials in the URL end up in logs, and
     cleartext http to another host sends both over the network unencrypted.
     The error never echoes the URL, which may hold a credential.
+
+    With `offline` (Config.offline), only a URL on this computer is allowed.
     """
     try:
         parts = urlsplit(url)
@@ -174,6 +176,11 @@ def check_base_url(vendor: str, url: str) -> None:
             f"base URL for {vendor!r} uses cleartext http:// to {host!r}, which would send keys and screenshots "
             "unencrypted; use https://, an SSH tunnel to a local port, or set FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1"
         )
+    if offline and not _is_loopback(host):
+        raise ValueError(
+            f"base URL for {vendor!r} is not on this computer; offline mode (FREEFALL_OFFLINE=1 or "
+            "offline = true) allows only localhost providers"
+        )
 
 
 # Turn limits when the user has not set max_turns. Drive tasks often need
@@ -188,6 +195,11 @@ class Config:
     provider: str = "openrouter:anthropic/claude-haiku-5.5"  # model_picks.json best overall
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
+    # Offline core (fork, offline Skydive clone): when True every spec the
+    # agent runs must stay on this computer: loopback-only provider base
+    # URLs, a local decider and speech-to-text, and no update or catalog
+    # fetches. FREEFALL_OFFLINE=1 or `offline = true` in the config file.
+    offline: bool = False
 
     # capture
     max_edge: int = 1280
@@ -325,7 +337,7 @@ class Config:
     def base_url(self, vendor: str) -> str:
         url = self.base_url_unchecked(vendor)
         if url:
-            check_base_url(vendor, url)
+            check_base_url(vendor, url, self.offline)
         return url
 
     def base_url_unchecked(self, vendor: str) -> str:
@@ -614,9 +626,15 @@ def load_config(
     cfg.stt_early = early
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
-    from .safety.egress import keep_local
+    from .safety.egress import check_offline, keep_local
 
     cfg.kept_local = keep_local(cfg)
+    # Offline core (fork): refuse any spec that would leave this computer,
+    # and put the shared HTTP client in loopback-only mode.
+    check_offline(cfg)
+    from .providers._http import set_offline
+
+    set_offline(cfg.offline)
     return cfg
 
 

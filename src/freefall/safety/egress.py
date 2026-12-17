@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-from ..config import Config, _is_loopback, split_spec
+from ..config import Config, ConfigError, _is_loopback, split_spec
 
 # Deciders that never call out: the offline keyword check and the test fake.
 OFFLINE_DECIDERS = frozenset({"local", "heuristic", "none", "fake"})
@@ -118,6 +118,52 @@ def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:
         )
         cfg.stt = "off"
     return notes
+
+
+def check_offline(cfg: Config) -> None:
+    """Offline core (fork): every spec the agent runs must stay on this computer.
+
+    load_config calls this after keep_local. A job the user did not name
+    (a default) is downgraded to its local form, like keep_unnamed_local
+    does; a job the user named that would leave the computer is refused,
+    because silently swapping it would override an explicit choice.
+    """
+    if not cfg.offline:
+        return
+    bad: list[str] = []
+    if cfg.provider and not is_local("provider", cfg.provider, cfg):
+        bad.append(f"provider {cfg.provider}")
+    if cfg.live_provider and not is_local("provider", cfg.live_provider, cfg):
+        if "live_provider" not in cfg.named:
+            cfg.live_provider = ""
+            cfg.kept_local.append(
+                "offline mode, so live voice is off (set live_provider to a model on this computer)"
+            )
+        else:
+            bad.append(f"live provider {cfg.live_provider}")
+    if cfg.decider and not is_local("decider", cfg.decider, cfg):
+        if "decider" not in cfg.named:
+            cfg.decider = "local"
+            cfg.kept_local.append("offline mode, so the safety check uses the offline 'local' checker")
+        else:
+            bad.append(f"decider {cfg.decider}")
+    if cfg.stt and not stt_is_local(cfg.stt, cfg):
+        if "stt" not in cfg.named:
+            cfg.stt = "off"
+            cfg.kept_local.append(
+                "offline mode, so push to talk is off until you pick a speech model on this computer"
+            )
+        else:
+            bad.append(f"speech-to-text {cfg.stt}")
+    if cfg.pointer:
+        url = cfg.dexter_url or ""
+        if not url or not _is_loopback(urlsplit(url).hostname):
+            bad.append(f"pointer {cfg.pointer}")
+    if bad:
+        raise ConfigError(
+            "offline mode (FREEFALL_OFFLINE=1 or offline = true) keeps every job on this "
+            "computer, but these specs would leave it: " + ", ".join(bad)
+        )
 
 
 def _same(spec: str, allowed: str) -> bool:

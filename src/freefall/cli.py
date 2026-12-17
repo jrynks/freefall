@@ -1929,8 +1929,39 @@ def cmd_mcp(args):
     run(args.http)
 
 
+def _offline_requested(args) -> bool:
+    """True when the offline core (fork) is on: FREEFALL_OFFLINE or the config file.
+
+    Read defensively: the administrative commands below run without a config
+    of their own, and a broken config must not hide the refusal.
+    """
+    raw = os.environ.get("FREEFALL_OFFLINE", "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    try:
+        return bool(_config_from_args(args).offline)
+    except Exception:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Offline core (fork): the network commands refuse instead of dialing out.
+    name = getattr(args.func, "__name__", "")
+    if _offline_requested(args) and (
+        name == "cmd_update"
+        or name == "cmd_models"
+        or (name == "cmd_speech_model" and getattr(args, "action", "") == "install")
+    ):
+        what = {"cmd_update": "update checks", "cmd_models": "the model catalog"}.get(
+            name, "speech-model downloads"
+        )
+        print(
+            f"error: offline mode (FREEFALL_OFFLINE=1 or offline = true): {what} need the "
+            "internet and are disabled",
+            file=sys.stderr,
+        )
+        return 1
     try:
         return int(args.func(args) or 0)
     except ConfigError as exc:
