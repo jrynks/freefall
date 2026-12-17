@@ -1,0 +1,22 @@
+# Fantum: the always-on brain (offline Skydive clone).
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/fantum-brain.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fantum-brain.service
+# The brain needs no graphical session: screen frames arrive from whichever
+# client connects (scripts/fantum starts one per task).
+[Unit]
+Description=Fantum brain (freefall serve, offline)
+Documentation=file:///home/jrynx/Documents/GitHub/Fantum/freefall/docs/fork-changes.md
+
+[Service]
+Type=simple
+WorkingDirectory=/home/jrynx/Documents/GitHub/Fantum/freefall
+Environment=FREEFALL_OFFLINE=1
+ExecStart=/home/jrynx/Documents/GitHub/Fantum/freefall/.venv/bin/python -m freefall.cli serve --config /home/jrynx/Documents/GitHub/Fantum/freefall/deploy/fantum.toml --host 127.0.0.1 --port 18767
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

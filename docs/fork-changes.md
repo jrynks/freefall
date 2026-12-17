@@ -84,8 +84,38 @@ the pre-fork audit and its GO decision are in
      live run with marked feedback, confirm/deny, unknown server,
      prompt listing).
 
+4. **Wayland portals run at runtime (Phase 3, partial)** — on the real KDE
+   Plasma Wayland session (Plasma 6.5 / xdg-desktop-portal-kde 6.8.4):
+   - ScreenCast portal capture works: the client (`--features pipewire`,
+     required) streams the real screen; the model sees and describes it.
+   - `FREEFALL_STOP_TRIGGER` (new, `clients/linux/src/monitor.rs`):
+     the stop-shortcut trigger is configurable; the default `LOGO+Escape`
+     collides with a desktop shortcut (System Monitor) and KDE keeps the
+     press. Also installed: `ai.freefall.app.desktop` (the KDE portal
+     refuses GlobalShortcuts without a registered app id) and the
+     `fantum-brain` service config below.
+   - Known KDE gap: the GlobalShortcuts portal registers the stop shortcut
+     but assigns no key silently (empty `trigger_description`, no dialog;
+     KDE bug 498575 area). The key must be set once in System Settings →
+     Shortcuts → Freefall. Deferred: the always-on service makes stop =
+     Ctrl+C on the client.
+
+5. **Always-on deployment** — `deploy/fantum-brain.service` (systemd user
+   service: `freefall.cli serve`, offline, auto-restart, enabled at login)
+   with `deploy/fantum.toml` (LM Studio planner, `reasoning_effort =
+   "none"` — measured to remove the planner's hidden-reasoning tokens,
+   local decider, offline, the demo MCP server) and `scripts/fantum`
+   (installed as `~/.local/bin/fantum`): hands one task to the resident
+   brain; the client captures per task through the portals. Stop = Ctrl+C.
+   Between tasks nothing is watched (frames flow only during a task):
+   "always ready", not "continuously observing".
+
 ## Not changed yet (plan milestones ahead)
 
-- Phase 3: Wayland ScreenCast/RemoteDesktop portals on the real session.
+- Phase 3 remainder: RemoteDesktop drive-mode input on the real session
+  (the headless client still refuses drive), the stop shortcut's KDE key
+  assignment, and the X11 re-check.
 - Phase 4: click-through Linux overlay (`clients/linux/src/overlay.rs`).
-- Phase 6: model comparison / optional DeepSeek planner.
+- Phase 6: model comparison / optional DeepSeek planner (note: the local
+  `deepseek-v4.1-flash` is text-only; a smaller VLM such as Qwen3-VL-8B
+  would be the faster-visual option).

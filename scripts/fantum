@@ -1,0 +1,71 @@
+#!/bin/sh
+# fantum — hand a task to the always-on Fantum brain (offline Skydive clone).
+#
+#   fantum "Describe what is on my screen"          (dry-run: records, injects nothing)
+#   FANTUM_APP=konsole fantum --live "type hello"   (background: acts on that app)
+#
+# The brain runs as the fantum-brain systemd user service (deploy/); this
+# script starts a client for one task: it captures the screen through the
+# Wayland portals (accept the share dialog the first time) and streams
+# frames to the brain until the task is done.
+#
+# Stop everything: Ctrl+C here (the client and its capture stop at once).
+set -eu
+
+ROOT=/home/jrynx/Documents/GitHub/Fantum/freefall
+BRAIN="${FANTUM_BRAIN:-ws://127.0.0.1:18767/v1/session}"
+CLIENT="$ROOT/clients/target/debug/freefall-linux"
+LIVE=0
+TEXT=""
+
+if [ ! -x "$CLIENT" ]; then
+  echo "fantum: client not built: $CLIENT" >&2
+  echo "        cd $ROOT/clients && cargo build -p freefall-linux --features pipewire" >&2
+  exit 1
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --live) LIVE=1; shift ;;
+    --dry) LIVE=0; shift ;;
+    --help|-h)
+      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) TEXT="$TEXT${TEXT:+ }$1"; shift ;;
+  esac
+done
+
+if [ -z "$TEXT" ]; then
+  echo "usage: fantum [--live] \"task text\"" >&2
+  exit 2
+fi
+
+if ! systemctl --user is-active --quiet fantum-brain.service 2>/dev/null; then
+  echo "fantum: the brain service is not running; starting it" >&2
+  systemctl --user start fantum-brain.service
+  i=0
+  while [ "$i" -lt 60 ]; do
+    curl -s -o /dev/null "http://127.0.0.1:18767/" && break
+    sleep 0.5
+    i=$((i + 1))
+  done
+fi
+
+MODE="--mode dry-run"
+if [ "$LIVE" -eq 1 ]; then
+  if [ -z "${FANTUM_APP:-}" ]; then
+    echo "fantum: --live acts on one app: set FANTUM_APP=NAME (its window title or app name); falling back to dry-run" >&2
+  else
+    MODE="--mode background --private $FANTUM_APP"
+  fi
+fi
+
+# --max-width 1280 keeps screenshots small enough for the local model
+# (the brain also suggests this when a frame is too slow to process).
+exec "$CLIENT" \
+  --brain "$BRAIN" \
+  --max-width 1280 \
+  $MODE \
+  --text "$TEXT" \
+  --yes --seconds "${FANTUM_SECONDS:-300}"

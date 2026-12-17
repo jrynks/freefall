@@ -1,0 +1,28 @@
+# Fantum (offline Skydive clone): the always-on brain configuration.
+# Used by deploy/fantum-brain.service (freefall.cli serve) and by the
+# scripts/fantum wrapper (which only talks to the brain; the client
+# captures the screen per task through the Wayland portals).
+
+provider = "lmstudio:qwen4-35b-a3b-abliterated-ud"
+decider = "local"
+
+# Offline core: every job stays on this computer (Phase 2).
+offline = true
+stt = "off"
+
+# The planner spends most of each turn on hidden reasoning; none is faster
+# and enough for command lines (measured 2026-12-17: 59 -> 0 reasoning
+# tokens on the same request).
+reasoning_effort = "none"
+
+# Generous caps for hand-run tasks; the client's --seconds is the real stop.
+max_seconds = 600
+log_sessions = true
+
+data_dir = "/home/jrynx/.local/share/fantum"
+runs_dir = "/home/jrynx/.local/state/fantum/runs"
+
+# The Phase 5 demo MCP server (stdio, offline): the planner can write
+# `call demo.echo {"text": "..."}` lines and the brain runs the tool.
+[mcp.demo]
+command = ["/home/jrynx/Documents/GitHub/Fantum/freefall/.venv/bin/python", "/home/jrynx/Documents/GitHub/Fantum/freefall/tests/fixtures/mcp_demo_server.py"]

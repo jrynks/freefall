@@ -496,8 +496,9 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
     let mut props: HashMap<&str, Value> = HashMap::new();
+    let trigger = monitor::stop_trigger(std::env::var("FREEFALL_STOP_TRIGGER").ok());
     props.insert("description", Value::from("Stop Freefall (everything it is doing)"));
-    props.insert("preferred_trigger", Value::from(monitor::STOP_SHORTCUT_TRIGGER));
+    props.insert("preferred_trigger", Value::from(trigger.as_str()));
     let shortcuts = vec![(monitor::STOP_SHORTCUT_ID, props)];
     let results = p
         .request(
