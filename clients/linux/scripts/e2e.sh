@@ -20,6 +20,21 @@ if [ "$(uname -s)" != "Linux" ]; then
   exit 2
 fi
 
+# Fork (offline Skydive clone): run hermetically inside a Wayland desktop.
+# - The fixtures must draw on Xvfb, not the live Wayland session: force GDK's
+#   X11 backend and hide the Wayland display from them.
+# - dbus-broker's a11y bus needs a systemd user session to activate the
+#   Registry ("unit failed" under a private dbus-run-session on dbus-broker
+#   distros); the plain dbus-daemon activates it from the service file.
+# - A private XDG_RUNTIME_DIR keeps the at-spi socket out of the user's
+#   /run/user/$UID, which a desktop session may leave stale.
+export GDK_BACKEND=x11
+export XDG_SESSION_TYPE=x11
+unset WAYLAND_DISPLAY EGL_PLATFORM
+export ATSPI_DBUS_IMPLEMENTATION=dbus-daemon
+export XDG_RUNTIME_DIR="$(mktemp -d "${TMPDIR:-/tmp}/freefall-e2e-rt.XXXXXXXX")"
+chmod 700 "$XDG_RUNTIME_DIR"
+
 # Re-run inside a private D-Bus session so nothing reaches the user's bus.
 if [ -z "${FREEFALL_E2E_INNER:-}" ]; then
   exec env FREEFALL_E2E_INNER=1 dbus-run-session -- "$0" "$@"
@@ -32,6 +47,7 @@ cleanup() {
   local result=$?
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
   for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
+  rm -rf -- "${XDG_RUNTIME_DIR:-}"
   if [ "$result" -eq 0 ]; then
     rm -rf -- "$SCRATCH"
   else
