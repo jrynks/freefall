@@ -110,7 +110,7 @@ the pre-fork audit and its GO decision are in
    Between tasks nothing is watched (frames flow only during a task):
    "always ready", not "continuously observing".
 
-6. **`--keep`: a resident capture client, and the LM Studio chat UX** —
+6. **`--keep`: a resident capture client, and the LM Studio chat UX** (superseded in part by 7) —
    the always-on direction the user chose ("lets just make Fantum always
    on", "yes, into lm studio"):
    - `clients/core/src/runner.rs`: new `--keep` flag. After connecting (and
@@ -143,6 +143,42 @@ the pre-fork audit and its GO decision are in
      answers ScreenCast `Start`; killing the portal-kde processes and
      letting D-Bus reactivate a fresh one fixed it. If `Start` times out
      after an update, restart the portal backends first.
+
+7. **The chat lives in its own window (the user: "the chat should be self
+   contained in the UX of our solution")** — Fantum no longer needs an LM
+   Studio conversation; the chat is part of Fantum:
+   - Brain (`src/freefall/server/__init__.py`): a `/v1/chat` websocket on
+     the existing `serve()` port. One JSON op per message
+     (`observe`, `tasks`, `task_status`, `run_task`, `act`, `decide`,
+     `stop`, `set_mode` — the `Session.call` set), answered per message;
+     `{"offline": true}` while no app session holds the screen; the same
+     one-session rule as the MCP control socket. The server now also
+     accepts the chat page's origin (`CHAT_PAGE_ORIGIN`,
+     `http://fantum.local`) next to the origin-less app clients; every
+     other browser origin is still rejected with 403. Test:
+     `tests/test_server.py::test_chat_endpoint_answers_and_reports_offline`.
+   - `deploy/fantum-chat.py`: the chat window — system `python3` with
+     GTK4 + WebKit 6, a dark chat UI (task bubbles, status, a 👁 button
+     that pulls and shows the latest screenshot), auto-reconnecting to
+     `ws://127.0.0.1:18767/v1/chat`.
+   - `deploy/fantum-chat.service` (systemd user service, enabled):
+     starts the window at login, after the brain and capture services.
+   - The LM Studio MCP registration (item 5) still works and stays as an
+     alternative surface; the window is the primary UX now.
+
+8. **Portal `Start` hangs after the system update (open)** — since the
+   update, ScreenCast `CreateSession` and `SelectSources` answer, but
+   `Start` never returns and no dialog appears (verified with a desktop
+   screenshot and with both backends). Tried, in order: restarting the
+   portal front/back ends, restarting PipeWire/WirePlumber, and routing
+   ScreenCast to the GTK backend (`~/.config/xdg-desktop-portal/portals.conf`,
+   `org.freedesktop.impl.portal.ScreenCast=gtk`). None fixed it. The
+   remaining suspect is the compositor itself: `kwin_wayland` has been
+   running since before the update (its on-disk binary was replaced — the
+   same stale-binary family that crashed xdg-desktop-portal at 10:01), and
+   portal-kde logs `zkde_screencast_unstable_v1 does not seem to be
+   available`-class errors. A logout/login (fresh KWin) is the expected
+   fix; all three services are enabled and come back by themselves.
 
 ## Not changed yet (plan milestones ahead)
 

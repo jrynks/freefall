@@ -127,6 +127,13 @@ class Hub:
         return self.owner_proof(data) is not None
 
     async def websocket(self, ws):
+        if ws.request.path == "/v1/chat":
+            # The Fantum chat window (deploy/fantum-chat.py): a long-lived
+            # request/response surface over the same Session.call ops the MCP
+            # server uses, so a chat can observe and run tasks on the
+            # resident screen session.
+            await self.chat(ws)
+            return
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
@@ -181,6 +188,51 @@ class Hub:
         finally:
             self.sessions.discard(s)
             await s.close()
+
+    """The ops the chat surface exposes: the Session.call set, minus nothing
+    -- but every one of them is answered per message, never streamed."""
+    CHAT_OPS = frozenset(
+        {
+            "observe",
+            "tasks",
+            "task_status",
+            "run_task",
+            "act",
+            "decide",
+            "stop",
+            "set_mode",
+        }
+    )
+
+    async def chat(self, ws):
+        """Answer chat requests until the window closes. Each message is
+        {"op": name, ...args}; each answer is {"value": ...} on success or
+        {"error": ...}, or {"offline": true} while no app session holds the
+        screen (the resident capture client is down). Same one-session rule
+        as the MCP control socket: tasks go to the app that holds the screen.
+        Loopback-only, like every other surface of this server."""
+        async for raw in ws:
+            try:
+                if not isinstance(raw, str):
+                    raise ValueError("expected a JSON object")
+                req = json.loads(raw)
+                if not isinstance(req, dict):
+                    raise ValueError("expected a JSON object")
+                req = dict(req)
+                op = req.pop("op", None)
+                if op not in self.CHAT_OPS:
+                    raise ValueError(f"unknown operation: {op}")
+                if not self.sessions:
+                    result = {"offline": True}
+                elif len(self.sessions) > 1:
+                    result = {"error": "connect only one app for chat control"}
+                else:
+                    result = {"value": await next(iter(self.sessions)).call(op, **req)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            except Exception:
+                result = {"error": "chat request failed"}
+            await ws.send(json.dumps(result))
 
     async def control(self, reader, writer, *, token=None):
         # Tracked so a brain shutdown can cancel it (cancel_control).
@@ -285,10 +337,19 @@ def ws_logger() -> logging.Logger:
     return log
 
 
+CHAT_PAGE_ORIGIN = "http://fantum.local"  # the chat window's page origin
+
+
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    # Origins: the app clients send none (None in the list allows that). The
+    # Fantum chat window is a WebKit page loading deploy/fantum-chat.py's
+    # HTML under this origin, and always sends one, so it is the one page
+    # origin allowed; every other browser origin stays rejected (403).
+    async with listen(
+        hub.websocket, host, port, max_size=8 << 20, origins=[None, CHAT_PAGE_ORIGIN], logger=ws_logger()
+    ):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:

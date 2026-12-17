@@ -319,6 +319,50 @@ def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
         asyncio.run(run())
 
 
+def test_chat_endpoint_answers_and_reports_offline(monkeypatch):
+    """The Fantum chat window's surface: one JSON op per message, answered
+    per message. With no app session holding the screen it says offline;
+    unknown ops are refused; the chat page's origin is accepted while other
+    browser origins are not."""
+    from pathlib import Path
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve as listen
+    from websockets.exceptions import InvalidStatus
+    from freefall import server
+
+    async def run():
+        ready = asyncio.get_running_loop().create_future()
+
+        @asynccontextmanager
+        async def capture_port(*args, **kwargs):
+            async with listen(*args, **kwargs) as listener:
+                ready.set_result(listener.sockets[0].getsockname()[1])
+                yield listener
+
+        monkeypatch.setattr(server, "listen", capture_port)
+        monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "test.sock")
+        task = asyncio.create_task(server.serve("127.0.0.1", 0, Config()))
+        try:
+            port = await asyncio.wait_for(ready, 5)
+            async with connect(f"ws://127.0.0.1:{port}/v1/chat", origin=server.CHAT_PAGE_ORIGIN, proxy=None) as ws:
+                await ws.send('{"op": "tasks"}')
+                assert json.loads(await ws.recv()) == {"offline": True}
+                await ws.send('{"op": "observe"}')
+                assert json.loads(await ws.recv()) == {"offline": True}
+                await ws.send('{"op": "nope"}')
+                assert "unknown operation" in json.loads(await ws.recv())["error"]
+                await ws.send("not json")
+                assert "error" in json.loads(await ws.recv())
+            with pytest.raises(InvalidStatus):
+                await connect(f"ws://127.0.0.1:{port}/v1/chat", origin="https://example.invalid", proxy=None)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with socket_dir() as directory:
+        asyncio.run(run())
+
+
 def test_http_auth(monkeypatch):
     import httpx
     import secrets

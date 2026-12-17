@@ -42,6 +42,64 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a Response may take: the user may be looking at a picker.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The file the portal's restore data (its saved selection) lives in, under
+/// `~/.freefall`. A full-screen session asks the portal to persist its
+/// selection (`persist_mode`) and replays the stored restore data when
+/// there is any: `Start` then restores the last pick — every screen, full
+/// size — without showing a dialog. The first launch shows the picker once
+/// and stores what it returned.
+const RESTORE_FILE: &str = "restore-data";
+
+fn restore_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(std::path::Path::new(&home).join(".freefall").join(RESTORE_FILE))
+}
+
+/// A D-Bus serialization context at the start of a buffer.
+fn ctxt() -> zbus::zvariant::serialized::Context {
+    zbus::zvariant::serialized::Context::new_dbus(zbus::zvariant::LE, 0)
+}
+
+/// Serialize a value to bytes, or fail with its error text.
+fn to_bytes(value: &OwnedValue) -> Result<Vec<u8>, String> {
+    zbus::zvariant::to_bytes(ctxt(), value)
+        .map(|data| data.bytes().to_vec())
+        .map_err(|e| format!("restore data: {e}"))
+}
+
+/// The stored restore data, if any. Opaque: the backend's own value goes
+/// back verbatim, so its signature and version stay whatever the portal
+/// sent.
+fn load_restore_data() -> Option<OwnedValue> {
+    let bytes = std::fs::read(restore_path()?).ok()?;
+    let data = zbus::zvariant::serialized::Data::new(bytes, ctxt());
+    data.deserialize::<OwnedValue>().ok().map(|(value, _)| value)
+}
+
+/// Store restore data for the next launch.
+fn save_restore_data(value: &OwnedValue) -> Result<(), String> {
+    let path = restore_path().ok_or("no HOME for the portal restore data")?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(&path, to_bytes(value)?).map_err(|e| format!("restore data: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// The smallest rectangle covering all of these `[x, y, w, h]` boxes.
+fn union_bounds(boxes: &[[f64; 4]]) -> [f64; 4] {
+    let x0 = boxes.iter().map(|b| b[0]).fold(f64::INFINITY, f64::min);
+    let y0 = boxes.iter().map(|b| b[1]).fold(f64::INFINITY, f64::min);
+    let x1 = boxes.iter().map(|b| b[0] + b[2]).fold(f64::NEG_INFINITY, f64::max);
+    let y1 = boxes.iter().map(|b| b[1] + b[3]).fold(f64::NEG_INFINITY, f64::max);
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
 impl Portal {
     pub fn connect() -> Result<Portal, String> {
         let conn = zbus::blocking::connection::Builder::session()
@@ -134,10 +192,16 @@ impl Portal {
     }
 
     /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). Shows the compositor's picker.
+    /// session). Full-screen sessions ask for every monitor and ask the
+    /// portal to remember the pick (`persist_mode`), and replay the stored
+    /// restore data when there is one: `Start` then captures the same
+    /// screens, full size, with no dialog. The first launch shows the
+    /// compositor's picker once and stores what it returned.
     pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
         const SC: &str = "org.freedesktop.portal.ScreenCast";
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
+        // Full screen: every monitor, and remembered for later launches.
+        let remember = !private && !remote;
         let session = self.create_session(if remote { RD } else { SC })?;
         let handle = ObjectPath::from(&session);
         if remote {
@@ -147,29 +211,44 @@ impl Portal {
             o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
-        let token = self.token();
-        let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
-        o.insert("types", Value::from(portal::source_type(private)));
-        o.insert("multiple", Value::from(false));
-        o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
-        if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
-            // Some backends do not offer an embedded cursor: ask without it.
+        let mut select = |with_cursor: bool| {
             let token = self.token();
             let mut o = Options::new();
             o.insert("handle_token", Value::from(token.as_str()));
             o.insert("types", Value::from(portal::source_type(private)));
-            o.insert("multiple", Value::from(false));
-            self.request(SC, "SelectSources", &token, &(&handle, o))?;
+            o.insert("multiple", Value::from(!private));
+            if with_cursor {
+                o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+            }
+            if remember {
+                // 2: persist until explicitly revoked.
+                o.insert("persist_mode", Value::from(2u32));
+                if let Some(rd) = load_restore_data() {
+                    o.insert("restore_data", Value::from(rd));
+                }
+            }
+            self.request(SC, "SelectSources", &token, &(&handle, o))
+        };
+        if select(true).is_err() {
+            // Some backends do not offer an embedded cursor: ask without it.
+            select(false)?;
         }
         let token = self.token();
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
-        let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
+        let mut all = streams.into_iter();
+        let first = all.next().ok_or("the portal started no stream")?;
+        if private && first.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
             return Err("Private mode needs a window, and a whole screen was picked".into());
+        }
+        let mut streams = vec![first];
+        streams.extend(all);
+        if remember && let Some(rd) = results.get("restore_data") {
+            // The portal hands back its saved pick; keep it verbatim so the
+            // next launch skips the dialog.
+            let _ = save_restore_data(rd);
         }
         let fd: OwnedFd = self
             .conn
@@ -184,9 +263,11 @@ impl Portal {
             .body()
             .deserialize()
             .map_err(e)?;
+        let stream = streams[0].clone();
         Ok(PortalSession {
             conn: self.conn,
             handle: session,
+            streams,
             stream,
             fd: Some(fd),
         })
@@ -259,12 +340,31 @@ fn parse_shortcuts(v: &Value) -> Vec<(String, String)> {
 pub struct PortalSession {
     conn: Connection,
     handle: OwnedObjectPath,
+    /// Every stream the portal started: one per monitor in full screen.
+    /// The first one is also [`PortalSession::stream`] (Private mode and
+    /// drive-mode input act on it).
+    pub streams: Vec<Stream>,
     pub stream: Stream,
-    /// The PipeWire remote; taken by the frame source.
+    /// The PipeWire remote; taken by the frame sources.
     pub fd: Option<OwnedFd>,
 }
 
 impl PortalSession {
+    /// The top-left of the union of all streams in the compositor's logical
+    /// space: the virtual screen's origin.
+    pub fn origin(&self) -> [i32; 2] {
+        let mut xy: Option<[i32; 2]> = None;
+        for s in &self.streams {
+            if let Some([x, y]) = s.position {
+                xy = Some(match xy {
+                    Some([mx, my]) => [mx.min(x), my.min(y)],
+                    None => [x, y],
+                });
+            }
+        }
+        xy.unwrap_or([0, 0])
+    }
+
     fn notify<B>(&self, method: &str, body: &B) -> Result<(), String>
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
@@ -310,16 +410,23 @@ pub trait FrameSource {
     fn latest(&self) -> Option<RawFrame>;
 }
 
-/// Capture over a portal stream.
+/// Capture over the portal's streams: one frame source per monitor. In
+/// full screen every stream is composited into a single virtual-screen
+/// frame, so the model sees (and clicks on) all screens as one image.
 pub struct PortalCapture {
     session: Rc<PortalSession>,
-    frames: Box<dyn FrameSource>,
+    /// One frame source per portal stream (one per monitor).
+    frames: Vec<(Stream, Box<dyn FrameSource>)>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
 }
 
 impl PortalCapture {
-    pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
+    pub fn new(
+        session: Rc<PortalSession>,
+        frames: Vec<(Stream, Box<dyn FrameSource>)>,
+        target: Option<TargetBinding>,
+    ) -> Self {
         PortalCapture {
             session,
             frames,
@@ -328,16 +435,67 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
+        self.frames.first()?.1.latest().map(|f| [f.width, f.height])
+    }
+
+    /// Every stream's bounds `[x, y, w, h]` in logical points.
+    fn stream_bounds(&self) -> Option<Vec<[f64; 4]>> {
+        let mut out = Vec::new();
+        for (s, f) in &self.frames {
+            let size = f.latest().map(|f| [f.width, f.height]);
+            out.push(s.bounds(size)?);
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     fn bounds(&self) -> Option<[f64; 4]> {
-        let b = self.session.stream.bounds(self.frame_size())?;
-        // A window stream is its own display: origin at 0,0.
-        Some(if self.target.is_some() {
-            [0.0, 0.0, b[2], b[3]]
-        } else {
-            b
+        let bs = self.stream_bounds()?;
+        if self.target.is_some() {
+            // A window stream is its own display: origin at 0,0.
+            let b = bs.first()?;
+            return Some([0.0, 0.0, b[2], b[3]]);
+        }
+        // Full screen: the smallest rectangle covering every monitor.
+        Some(union_bounds(&bs))
+    }
+
+    /// One frame of the whole virtual screen: every monitor's stream pasted
+    /// onto a black canvas at its position. A stream whose frame has not
+    /// arrived yet stays black; coordinates map linearly onto the union of
+    /// the monitors, so a click at any point lands on the right screen.
+    fn grab_virtual(&mut self, plan: &CapturePlan) -> Result<Frame, String> {
+        let bounds = self.bounds().ok_or("unknown stream size")?;
+        let (stream, source) = self.frames.first().ok_or("no portal stream")?;
+        let first = source.latest().ok_or("no frame from the compositor yet")?;
+        let sb = stream
+            .bounds(Some([first.width, first.height]))
+            .ok_or("stream without size")?;
+        let sx = first.width as f64 / sb[2].max(1.0);
+        let sy = first.height as f64 / sb[3].max(1.0);
+        let mut canvas = Canvas::black(
+            ((bounds[2] * sx).round() as u32).max(1),
+            ((bounds[3] * sy).round() as u32).max(1),
+        );
+        let clip = [0i64, 0, canvas.width as i64, canvas.height as i64];
+        for (s, source) in &self.frames {
+            let Some(f) = source.latest() else { continue };
+            let Some(sb) = s.bounds(Some([f.width, f.height])) else {
+                continue;
+            };
+            let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
+            let dx = ((sb[0] - bounds[0]) * sx).round() as i64;
+            let dy = ((sb[1] - bounds[1]) * sy).round() as i64;
+            canvas.paste(&rgb, f.width, f.height, dx, dy, clip);
+        }
+        if plan.keep.is_some() {
+            return Err("Private mode without a window stream".into());
+        }
+        let canvas = canvas.fit_width(pixels::frame_width());
+        Ok(Frame {
+            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
+            width: canvas.width,
+            height: canvas.height,
+            owner: None,
         })
     }
 }
@@ -345,7 +503,17 @@ impl PortalCapture {
 impl Capture for PortalCapture {
     fn displays(&self) -> Vec<DisplayInfo> {
         let Some(b) = self.bounds() else { return Vec::new() };
-        let scale = self.frame_size().map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
+        // Buffer pixels per point, from the first stream (monitors on one
+        // compositor share their scale).
+        let scale = self
+            .frames
+            .first()
+            .and_then(|(s, f)| {
+                let f = f.latest()?;
+                let sb = s.bounds(Some([f.width, f.height]))?;
+                (sb[2] > 0.0).then_some(f.width as f64 / sb[2])
+            })
+            .unwrap_or(1.0);
         vec![DisplayInfo {
             id: 1,
             width_pt: b[2],
@@ -367,7 +535,12 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
+        // Several monitors: one virtual-screen canvas with every stream.
+        if self.frames.len() > 1 && self.target.is_none() {
+            return self.grab_virtual(plan);
+        }
+        let (stream, source) = self.frames.first().ok_or("no portal stream")?;
+        let f = source.latest().ok_or("no frame from the compositor yet")?;
         let bounds = self.bounds().ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
@@ -388,7 +561,7 @@ impl Capture for PortalCapture {
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
-            (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
+            (true, Some(t)) if stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
             (true, _) => return Err("Private mode without a window stream".into()),
         };
         let canvas = canvas.fit_width(pixels::frame_width());
@@ -399,6 +572,7 @@ impl Capture for PortalCapture {
             owner,
         })
     }
+
 }
 
 // ------------------------------------------------------------------ drive-mode input
@@ -431,7 +605,9 @@ impl Input for RemoteInput {
         }
         let s = &self.session;
         let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
+        // Coordinates are global points; the virtual screen starts at the
+        // union of the monitors, not at the first stream.
+        let origin = s.origin();
         for op in input::ops(events)? {
             match op {
                 Op::Motion { x, y } => s.notify(
@@ -579,5 +755,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(streams(props), vec![want]);
+    }
+
+    #[test]
+    fn the_virtual_screen_covers_every_monitor() {
+        // Two side-by-side 2560x1440 monitors: the union spans both.
+        assert_eq!(
+            union_bounds(&[[0.0, 0.0, 2560.0, 1440.0], [2560.0, 0.0, 2560.0, 1440.0]]),
+            [0.0, 0.0, 5120.0, 1440.0]
+        );
+        // A monitor above and right of the origin keeps the negative corner.
+        assert_eq!(
+            union_bounds(&[[0.0, 0.0, 100.0, 100.0], [-50.0, -20.0, 100.0, 100.0]]),
+            [-50.0, -20.0, 150.0, 120.0]
+        );
+        // One monitor: the union is the monitor.
+        assert_eq!(union_bounds(&[[10.0, 20.0, 300.0, 200.0]]), [10.0, 20.0, 300.0, 200.0]);
+    }
+
+    #[test]
+    fn stored_restore_data_round_trips_verbatim() {
+        // The backend's saved pick (portal-kde sends a (suv) tuple) must go
+        // back byte-identical, or the portal ignores it and shows the picker.
+        let pick = Value::from(("KDE", 3u32, 7u32)).try_to_owned().expect("owns");
+        let bytes = to_bytes(&pick).expect("serializes");
+        let data = zbus::zvariant::serialized::Data::new(bytes.clone(), ctxt());
+        let back: OwnedValue = data.deserialize().expect("reads back").0;
+        assert_eq!(to_bytes(&back).expect("reserializes"), bytes);
     }
 }
