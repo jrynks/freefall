@@ -291,6 +291,11 @@ class Config:
     # answer with command lines fast. [ollama] think = true keeps it on for
     # every model; think = ["qwen3-vl:8b"] keeps it on for those models only.
     ollama: dict[str, Any] = field(default_factory=dict)
+    # MCP tool servers (fork, offline Skydive clone): [mcp.<name>] tables,
+    # validated by mcp_client.parse_servers (mcp.<name>: transport, command,
+    # url, network, enabled, allowed_tools). The planner writes
+    # `call server.tool {json}` lines and the brain runs the tool.
+    mcp: dict[str, Any] = field(default_factory=dict)
     # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
     # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
     # "none" to turn thinking off on a server that thinks by default. "" =
@@ -635,6 +640,11 @@ def load_config(
     from .providers._http import set_offline
 
     set_offline(cfg.offline)
+    # MCP tool servers (fork): validate every [mcp.<name>] table now, so a
+    # bad one fails at startup, not at the first `call` line.
+    from .mcp_client import parse_servers
+
+    parse_servers(cfg.mcp, offline=cfg.offline)
     return cfg
 
 

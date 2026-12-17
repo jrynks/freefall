@@ -17,6 +17,9 @@ One command per line; a line is executed as soon as its newline arrives.
     press #N | click #N  type #N "text"  focus #N   (act on element N of the
                                                      accessibility table)
     point X Y ["label"] | point #N ["label"]        (Guide: show, never act)
+    call server.tool {"arg": ...}         (run one tool of an MCP server;
+                                           the brain executes it, the client
+                                           never sees the line)
     circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear
     box, ellipse, line, stroke, step, label, card, text, pen, marker, erase,
     answer                                          (drawings and the answer
@@ -34,6 +37,7 @@ not start with a verb are ignored (kept in `LineParser.prose`).
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Union
@@ -65,6 +69,7 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    "call",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -108,6 +113,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
 STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
+MAX_CALL_ARGS_CHARS = 4_000
 MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
@@ -116,6 +122,7 @@ MAX_OPEN_CHARS = 200
 MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
+_CALL = re.compile(r"^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\s*(\{.*\})?\s*$", re.S)
 
 
 def quote(text: str) -> str:
@@ -435,6 +442,27 @@ def parse_line(
             if error := link_error(text):
                 return bad(error)
         return Command(verb, {"text": text}, raw, index)
+
+    if verb == "call":
+        # `call server.tool {"arg": ...}`: one tool of an MCP server. The
+        # brain runs it (safety asks before anything not read-only); the
+        # arguments are data for the tool, never a command of their own.
+        cm = _CALL.match(rest)
+        if cm is None:
+            return None if verb_word[0].isupper() else bad("call needs server.tool: call server.tool {\"arg\": ...}")
+        args_text = (cm.group(3) or "").strip()
+        args: dict[str, Any] = {}
+        if args_text:
+            if len(args_text) > MAX_CALL_ARGS_CHARS:
+                return bad(f"call arguments longer than {MAX_CALL_ARGS_CHARS} chars")
+            try:
+                parsed_args = json.loads(args_text)
+            except ValueError:
+                return bad("call arguments must be a JSON object: call server.tool {\"arg\": ...}")
+            if not isinstance(parsed_args, dict):
+                return bad("call arguments must be a JSON object: call server.tool {\"arg\": ...}")
+            args = parsed_args
+        return Command("call", {"server": cm.group(1), "tool": cm.group(2), "args": args}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
 

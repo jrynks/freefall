@@ -44,9 +44,48 @@ the pre-fork audit and its GO decision are in
    LM Studio and nothing tries to connect. Verified with the Xvfb harness
    against `lmstudio:qwen4-35b-a3b-abliterated-ud`.
 
+3. **MCP tools (Phase 5)** — third-party tools over the Model Context
+   Protocol, planned as `call` lines:
+   - `src/freefall/mcp_client/` (new): `parse_servers` validates
+     `[mcp.<name>]` config tables (transport stdio|streamable-http,
+     command/args, url, network offline|online, enabled, allowed_tools;
+     unknown keys refused; offline mode refuses online servers and
+     non-loopback URLs like every other remote spec). `McpHub` lists a
+     server's tools (cached; an unreachable server is not re-dialled for
+     60 s) and calls one on a fresh connection per call (mcp SDK 1.30,
+     30 s listing / 120 s call timeouts). Read-only comes from the tool's
+     annotations; absent means unknown.
+   - `src/freefall/safety/untrusted.py` (new): `mark_untrusted` wraps
+     tool output in `<data source="…" trust="untrusted">`, truncates it,
+     and neutralizes an inner `</data>` so the tool cannot end the block
+     early or inject instructions of its own.
+   - `commands.py`: `call` verb; `call server.tool {"arg": …}` parses to
+     a Command with `server`/`tool`/`args` (JSON object, ≤ 4000 chars);
+     prose like "Call the API" stays prose; not a Guide, string or
+     mutating verb.
+   - `brain/loop.py`: `Brain(mcp=…)`; `_dispatch` routes `call` to
+     `_call_tool`, which resolves the tool, honours `allowed_tools`, and
+     asks the user (the same terminal confirmation as a risky click) for
+     anything not known read-only or on an online server; dry-run records
+     without executing. The result comes back through
+     `mark_untrusted` as feedback. `_mcp_section` lists the servers and
+     tools in the system prompt (`brain/prompt.py` gains
+     `mcp_section`).
+   - `config.py`: `mcp` dict field, validated in `load_config`.
+     `cli.py cmd_run` and `server/session.py brain()` build the hub and
+     pass it to the brain.
+   - Rust parity (`clients/brain/lines/src/commands.rs`): `call` verb
+     and the same parse arm; 16 parity fixture cases in
+     `clients/brain/lines/tests/fixtures/lines_cases.json` generated from
+     the Python parser.
+   - Tests: `tests/test_call_command.py`, `tests/test_mcp_client.py`
+     (incl. the stdio fixture server `tests/fixtures/mcp_demo_server.py`
+     and the injection case), `tests/test_brain_mcp.py` (dry-run record,
+     live run with marked feedback, confirm/deny, unknown server,
+     prompt listing).
+
 ## Not changed yet (plan milestones ahead)
 
 - Phase 3: Wayland ScreenCast/RemoteDesktop portals on the real session.
 - Phase 4: click-through Linux overlay (`clients/linux/src/overlay.rs`).
-- Phase 5: MCP client (`src/freefall/mcp_client/`), `CALL` command line,
-  untrusted-output marking (`src/freefall/safety/untrusted.py`).
+- Phase 6: model comparison / optional DeepSeek planner.

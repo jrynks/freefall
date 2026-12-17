@@ -987,6 +987,18 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
+    # MCP tool servers (fork, offline Skydive clone): the planner writes
+    # `call server.tool {json}` lines and the brain runs the tool here.
+    from .mcp_client import McpHub, parse_servers
+
+    mcp_servers = parse_servers(cfg.mcp, offline=cfg.offline)
+    mcp_hub = McpHub(mcp_servers) if mcp_servers else None
+    if mcp_hub is not None:
+        out(
+            "mcp servers: "
+            + ", ".join(f"{s.name} ({s.transport}{', online' if s.network == 'online' else ''})" for s in mcp_servers)
+        )
+
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -1000,6 +1012,7 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        mcp=mcp_hub,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,

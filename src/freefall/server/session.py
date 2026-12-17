@@ -988,6 +988,14 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        # MCP tool hub (fork, offline Skydive clone): built once per session
+        # from [mcp.<name>] tables; `call server.tool {json}` lines run here.
+        hub = getattr(self, "_mcp_hub", None)
+        if hub is None and cfg.mcp:
+            from ..mcp_client import McpHub, parse_servers
+
+            hub = McpHub(parse_servers(cfg.mcp, offline=cfg.offline))
+            self._mcp_hub = hub
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -997,6 +1005,7 @@ class Session:
             tasks=self.tasks,
             gate=WireGate(self, decision),
             printer=lambda _: None,
+            mcp=hub,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,

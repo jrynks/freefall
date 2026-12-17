@@ -260,6 +260,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    mcp_section: str = "",
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -278,6 +279,8 @@ def system_prompt(
     the v1 Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
+    mcp_section: the configured MCP servers and their tools (loop.py
+    `_mcp_section`); "" when none. Appended after the pointer section.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -296,7 +299,7 @@ def system_prompt(
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    return prompt + el + (POINT_PROMPT if pointer else "") + mcp_section + seen + _language_hint(language)
 
 
 def build_context(
