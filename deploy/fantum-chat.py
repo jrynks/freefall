@@ -217,13 +217,13 @@ function pollTask(id) {
 }
 
 function renderFinal(v) {
-  const title = v.title ? "\u201c" + v.title + "\u201d" : "the task";
+  const title = v.title ? "\\u201c" + v.title + "\\u201d" : "the task";
   let out;
   if (v.state === "done") out = "✔ Done: " + esc(title);
   else if (v.state === "stopped") out = "■ Stopped: " + esc(title);
   else out = esc(title) + " — " + esc(String(v.state || "finished"));
-  for (const n of v.notes || []) out += "\n• " + esc(String(n && n.text != null ? n.text : n));
-  if (v.outcome && v.outcome !== "completed") out += "\n(" + esc(v.outcome) + ")";
+  for (const n of v.notes || []) out += "\\n• " + esc(String(n && n.text != null ? n.text : n));
+  if (v.outcome && v.outcome !== "completed") out += "\\n(" + esc(v.outcome) + ")";
   add("fantum", out);
   say(v);
 }
