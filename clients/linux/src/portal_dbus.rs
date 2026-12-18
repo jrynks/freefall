@@ -588,11 +588,25 @@ impl Capture for PortalCapture {
 /// compositor's dialog).
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    /// Whether the session was started for one window (Private mode).
+    /// Kept so a re-created session asks for the same thing.
+    private: bool,
 }
 
 impl RemoteInput {
-    pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+    pub fn new(session: Rc<PortalSession>, private: bool) -> Self {
+        RemoteInput { session, private }
+    }
+
+    /// The portal drops sessions when the compositor reconfigures (a monitor
+    /// power event, an output change) even though the streams we captured
+    /// keep flowing: later posts then fail with `AccessDenied: Invalid
+    /// session`. Build a fresh drive session; the stored restore data and
+    /// the granted permissions make it silent.
+    fn recreate(&mut self) -> Result<(), String> {
+        let session = Portal::connect()?.start(self.private, true)?;
+        self.session = Rc::new(session);
+        Ok(())
     }
 }
 
@@ -610,6 +624,27 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
+        match self.post_drive(events, target) {
+            Err(err)
+                if err.contains("Invalid session") || err.contains("AccessDenied") =>
+            {
+                // The session is gone (compositor reconfiguration); rebuild
+                // it and retry the whole event list once.
+                eprintln!("freefall: portal input session was dropped ({err}); re-created it");
+                self.recreate()?;
+                self.post_drive(events, target)
+            }
+            result => result,
+        }
+    }
+}
+
+impl RemoteInput {
+    fn post_drive(
+        &mut self,
+        events: &[PlannedEvent],
+        _target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
         let s = &self.session;
         let handle = ObjectPath::from(&s.handle);
         // Coordinates are global points; the virtual screen starts at the

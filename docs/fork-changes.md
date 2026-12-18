@@ -325,6 +325,31 @@ the pre-fork audit and its GO decision are in
     a highlight wash and an arrow appeared over the desktop and faded on
     their ttl.
 
+14. **Drive input survives portal session loss (Phase 6)** — on the real
+    KDE session the portal's RemoteDesktop session is invalidated without
+    warning: a monitor power event (a DRM hotplug on `/dev/dri/cardN`)
+    makes KWin reconfigure its outputs, and every later pointer post then
+    fails with `org.freedesktop.DBus.Error.AccessDenied: Invalid session`
+    until the capture client restarts — the resident always-on client would
+    lose drive mode whenever the screen powers off. (The PipeWire capture
+    stream keeps flowing through it; only the portal session object dies.)
+    - `clients/linux/src/portal_dbus.rs`: `RemoteInput` keeps the session's
+      `private` flag and, when a post fails with `Invalid session` or
+      `AccessDenied`, re-creates the RemoteDesktop session
+      (`Portal::connect().start(private, true)` — silent, thanks to the
+      persistent mega-auth grants and the stored restore data) and retries
+      the event list once, logging `freefall: portal input session was
+      dropped …; re-created it`.
+    - Verified live: restarting the `xdg-desktop-portal` frontend (which
+      drops its session table) made the next post fail with
+      `AccessDenied: Invalid session`; the client re-created the session
+      with no dialog and both drive tasks completed at normal speed.
+    - Known remaining gap: when the portal-kde backend itself restarts the
+      stale session dies silently — the backend logs "non-existing session"
+      and the post is a no-op with no error the client can see, so drive
+      tasks degrade to max-turns instead of failing fast. Detecting it needs
+      input-effect verification, not D-Bus errors.
+
 ## Not changed yet (plan milestones ahead)
 
 - Phase 3 remainder: the X11 re-check (drive works on this Wayland
@@ -335,6 +360,8 @@ the pre-fork audit and its GO decision are in
   `pen`/`marker`, `answer`, `@id`/`keep` options, `draw.event` feedback):
   the client does not send the `draw` capability yet, so the brain only
   sends the legacy subset; the overlay could grow the rest.
-- Phase 6: model comparison / optional DeepSeek planner (note: the local
-  `deepseek-v4.1-flash` is text-only; a smaller VLM such as Qwen3-VL-8B
-  would be the faster-visual option).
+- Phase 6 remainder: the optional DeepSeek planner (note: the local
+  `deepseek-v4.1-flash` is text-only). The model comparison itself is done:
+  see `BENCHMARKS.md` ("Live drive benchmarks on the Fantum machine") —
+  Qwen4-35B-A3B-abliterated-UD 4/4 vs Qwen3-VL-8B 1/4 on the same task
+  list; the 35B stays the planner.
