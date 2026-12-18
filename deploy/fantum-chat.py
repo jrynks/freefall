@@ -3,17 +3,22 @@
 
 A small GTK4 + WebKit window whose page talks to the always-on brain
 (`fantum-brain.service`) over its `/v1/chat` websocket: type a task, watch
-the screen session run it, pull a fresh screenshot with one button, talk to
-it with the microphone, and hear its answers read back.
+the screen session run it, and pull a fresh screenshot with one button.
 
-Voice is fully local and self-contained in this window:
-  🎙 records the microphone with GStreamer (16 kHz mono PCM); on stop the
-     audio goes to the brain as one binary websocket frame, Whisper
-     transcribes it, and the transcript lands in the chat as your message
-     and is sent straight to the screen session as a task.
-  🔊 every Fantum reply is sent back to the brain as {"op": "speak"},
-     Kokoro synthesizes it, and this window plays the wav with GStreamer.
-     The speaker button in the header mutes the reading aloud.
+Voice is always on and fully local:
+  The microphone is always listening. freefall's energy VAD (imported
+  straight from the repo's src) segments speech; when an utterance ends,
+  the audio goes to the brain as one binary websocket frame, Whisper
+  transcribes it, and the transcript lands in the chat as your message and
+  is sent straight on as a task. While Fantum is talking, the microphone is
+  muted so it never transcribes its own voice.
+  Every Fantum reply's readable text is synthesized by Kokoro and played
+  through this window; the 🔊 header button mutes the readback.
+
+A tray icon (StatusNotifierItem over plain session D-Bus,
+`fantum_tray.py`) toggles the always-on listening on and off, reopens the
+window, and quits. Closing the window does not stop Fantum — the tray
+keeps running.
 
 The brain needs the resident capture client (`fantum-capture.service`) for
 tasks and screenshots; voice works even while no screen session holds the
@@ -27,8 +32,10 @@ Or as a service:
 """
 
 import base64
+import importlib.util
 import json
 import os
+import sys
 import tempfile
 
 import gi
@@ -38,8 +45,22 @@ gi.require_version("WebKit", "6.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst, Gtk, WebKit  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fantum_tray  # noqa: E402  (same directory)
+
 BRAIN_URL = "ws://127.0.0.1:18767/v1/chat"
 MIC_RATE = 16_000  # the brain's Whisper listens for exactly this
+MIC_ON_ICON = "microphone-sensitivity-high-symbolic"
+MIC_OFF_ICON = "microphone-sensitivity-muted-symbolic"
+
+# The energy VAD is pure standard-library Python; load it from the repo
+# instead of copying it, so the chat window and the brain share one VAD.
+_vad_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "freefall", "audio", "vad.py")
+_vad_spec = importlib.util.spec_from_file_location("fantum_vad", _vad_path)
+_vad = importlib.util.module_from_spec(_vad_spec)
+sys.modules["fantum_vad"] = _vad  # dataclasses look the module up by name
+_vad_spec.loader.exec_module(_vad)
+EnergyVAD = _vad.EnergyVAD
 
 HTML = """<!doctype html>
 <html><head><meta charset="utf-8"><title>Fantum</title>
@@ -56,6 +77,8 @@ HTML = """<!doctype html>
     display: flex; align-items: center; gap: 10px; flex: none;
   }
   header b { font-size: 15px; }
+  #listen { font-size: 12px; color: #8b93a1; }
+  #listen.on { color: #6fcf7c; }
   #status { font-size: 12px; color: #8b93a1; margin-left: auto; }
   #status.online { color: #6fcf7c; }
   #status.offline { color: #e0a44c; }
@@ -83,17 +106,15 @@ HTML = """<!doctype html>
   }
   button:hover { filter: brightness(1.15); }
   button:disabled { opacity: .5; cursor: default; }
-  #mic.rec { background: #a33; animation: pulse 1.2s infinite; }
-  @keyframes pulse { 50% { filter: brightness(1.4); } }
 </style></head>
 <body>
-<header><b>🪂 Fantum</b><span id="status">connecting…</span>
+<header><b>🪂 Fantum</b><span id="listen" class="on">🎙 listening</span>
+<span id="status">connecting…</span>
 <button id="tts" title="Read Fantum's replies aloud">🔊</button></header>
 <div id="log"></div>
 <div id="busy">working…</div>
 <footer>
-  <textarea id="text" placeholder="Ask Fantum to do something on this computer…"></textarea>
-  <button id="mic" title="Talk: click to speak, click again to send">🎙</button>
+  <textarea id="text" placeholder="Ask Fantum to do something on this computer, or just talk…"></textarea>
   <button id="look" title="What does Fantum see right now?">👁</button>
   <button id="send">Send</button>
 </footer>
@@ -104,11 +125,11 @@ const busy = document.getElementById("busy");
 const text = document.getElementById("text");
 const sendBtn = document.getElementById("send");
 const lookBtn = document.getElementById("look");
-const micBtn = document.getElementById("mic");
+const listen = document.getElementById("listen");
 const ttsBtn = document.getElementById("tts");
 const bridge = window.webkit.messageHandlers.fantum;
 let ws = null, pending = null, retry = 1000;
-let recording = false, waitingTranscript = false, waitingSpeak = false, ttsOn = true;
+let waitingTranscript = false, waitingSpeak = false, ttsOn = true;
 
 function add(cls, html) {
   const d = document.createElement("div");
@@ -140,7 +161,7 @@ function connect() {
     if (waitingTranscript && v && typeof v.transcript === "string") {
       waitingTranscript = false; setBusy(null);
       const t = v.transcript.trim();
-      if (!t) { add("sys", "Fantum heard nothing."); return; }
+      if (!t) return;
       add("user", esc(t));
       setBusy("working…");
       ws.send(JSON.stringify({ op: "run_task", text: t }));
@@ -148,7 +169,7 @@ function connect() {
     }
     if (waitingSpeak && v && typeof v.wav === "string") {
       waitingSpeak = false;
-      if (ttsOn) bridge.postMessage(JSON.stringify({ type: "play", wav: v.wav, rate: v.rate }));
+      if (ttsOn) bridge.postMessage(JSON.stringify({ type: "play", wav: v.wav }));
       return;
     }
     if (pending) { pending.remove(); pending = null; }
@@ -236,33 +257,23 @@ ttsBtn.onclick = () => {
   ttsBtn.title = ttsOn ? "Read Fantum's replies aloud" : "Muted — click to read aloud";
 };
 
-// Voice input: the GTK side records; this hands the PCM to the brain as one
-// binary frame and waits for the transcript.
-micBtn.onclick = () => {
-  if (recording) {
-    bridge.postMessage(JSON.stringify({ type: "mic-stop" }));
-    micBtn.classList.remove("rec");
-    recording = false;
-    setBusy("transcribing…");
-  } else {
-    bridge.postMessage(JSON.stringify({ type: "mic" }));
-    micBtn.classList.add("rec");
-    recording = true;
-    setBusy("listening — click 🎙 again when done");
-  }
-};
-window.__fantumMic = (b64) => {
-  if (!ws || ws.readyState !== 1) { setBusy(null); add("err", "the brain is not connected"); return; }
+// Always-on voice: the GTK side listens and hands each finished utterance
+// over; this sends it to the brain as one binary frame and waits for the
+// transcript, which becomes the user's message and a task.
+window.__fantumUtterance = (b64) => {
+  if (!ws || ws.readyState !== 1) { add("err", "the brain is not connected"); return; }
   waitingTranscript = true;
+  setBusy("transcribing…");
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   ws.send(bytes.buffer);
 };
-window.__fantumMicError = (msg) => {
-  recording = false; micBtn.classList.remove("rec");
-  setBusy(null); add("err", msg);
+window.__fantumVoiceError = (msg) => { add("err", msg); };
+window.__fantumListen = (on) => {
+  listen.textContent = on ? "🎙 listening" : "🎙 paused";
+  listen.className = on ? "on" : "";
 };
 
-add("sys", " Fantum is always watching this computer. Give it a task, or click 🎙 and talk. ");
+add("sys", " Fantum is always watching and always listening. Talk, or give it a task. ");
 connect();
 text.focus();
 </script>
@@ -271,19 +282,23 @@ text.focus();
 
 
 class VoiceIO:
-    """Microphone recording and reply playback, both through GStreamer.
+    """Always-on microphone with freefall's energy VAD, and reply playback.
 
-    The page controls everything over the "fantum" script-message bridge;
-    recordings come back to the page as base64 through window.__fantumMic.
+    The page is controlled over the "fantum" script-message bridge; finished
+    utterances go back to the page as base64 through
+    window.__fantumUtterance. The microphone is muted while Fantum's own
+    voice plays, so it never transcribes itself.
     """
 
-    def __init__(self, view):
-        self.view = view
+    def __init__(self, get_view):
+        self._get_view = get_view
+        self.vad = EnergyVAD()
+        self.enabled = True
         self.rec = None
         self.chunks: list[bytes] = []
         self.player = None
 
-    # -- microphone -------------------------------------------------------
+    # -- microphone ---------------------------------------------------------
 
     @staticmethod
     def _default_source() -> str | None:
@@ -300,6 +315,7 @@ class VoiceIO:
 
     def _start_recording(self) -> bool:
         self.chunks = []
+        self.vad = EnergyVAD()
         sources = ["pulsesrc", "autoaudiosrc"]
         default = self._default_source()
         if default:
@@ -314,8 +330,7 @@ class VoiceIO:
             if rec.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 rec.set_state(Gst.State.NULL)
                 continue
-            bus = rec.get_bus()
-            bus.add_watch(GLib.PRIORITY_DEFAULT, self._bus_watch)
+            rec.get_bus().add_watch(GLib.PRIORITY_DEFAULT, self._bus_watch)
             self.rec = rec
             return True
         return False
@@ -327,8 +342,18 @@ class VoiceIO:
         buf = sample.get_buffer()
         ok, mapped = buf.map(Gst.MapFlags.READ)
         if ok:
-            self.chunks.append(bytes(mapped.data))
+            pcm = bytes(mapped.data)
             buf.unmap(mapped)
+        else:
+            return Gst.FlowReturn.OK
+        if self.player is not None:
+            return Gst.FlowReturn.OK  # Fantum is talking; do not hear itself
+        for event in self.vad.feed(pcm):
+            if event.kind == "end" and len(event.pcm) > 4000:
+                self.push_js(
+                    "window.__fantumUtterance(%s)"
+                    % json.dumps(base64.b64encode(event.pcm).decode("ascii"))
+                )
         return Gst.FlowReturn.OK
 
     def _bus_watch(self, _bus, message):
@@ -337,27 +362,22 @@ class VoiceIO:
             if self.rec is not None:
                 rec, self.rec = self.rec, None
                 rec.set_state(Gst.State.NULL)
-                self.push_js(
-                    "window.__fantumMicError(%s)"
-                    % json.dumps(f"microphone failed: {detail}")
-                )
+                self.push_js("window.__fantumVoiceError(%s)" % json.dumps(f"microphone failed: {detail}"))
             elif self.player is not None:
                 self._stop_player()
         elif message.type == Gst.MessageType.EOS and self.player is not None:
             self._stop_player()
         return True
 
-    def toggle_mic(self):
-        if self.rec is not None:
-            chunks, rec = self.chunks, self.rec
-            self.chunks, self.rec = [], None
+    def set_enabled(self, on: bool):
+        """The tray toggle: pause or resume the always-on listening."""
+        self.enabled = bool(on)
+        if on and self.rec is None:
+            if not self._start_recording():
+                self.push_js('window.__fantumVoiceError("no microphone found")')
+        elif not on and self.rec is not None:
+            rec, self.rec = self.rec, None
             rec.set_state(Gst.State.NULL)
-            pcm = b"".join(chunks)
-            self.push_js(
-                "window.__fantumMic(%s)" % json.dumps(base64.b64encode(pcm).decode("ascii"))
-            )
-        elif not self._start_recording():
-            self.push_js('window.__fantumMicError("no microphone found")')
 
     # -- speaker ------------------------------------------------------------
 
@@ -370,7 +390,7 @@ class VoiceIO:
             with os.fdopen(fd, "wb") as f:
                 f.write(base64.b64decode(wav_b64))
         except OSError as exc:
-            self.push_js("window.__fantumMicError(%s)" % json.dumps(f"cannot play audio: {exc}"))
+            self.push_js("window.__fantumVoiceError(%s)" % json.dumps(f"cannot play audio: {exc}"))
             return
         player = Gst.parse_launch(f"playbin uri=file://{path}")
         player.get_bus().add_watch(GLib.PRIORITY_DEFAULT, self._bus_watch)
@@ -392,12 +412,19 @@ class VoiceIO:
     # -- bridge -------------------------------------------------------------
 
     def push_js(self, code: str):
-        self.view.evaluate_javascript(code, -1, None, None, None, None)
+        view = self._get_view()
+        if view is not None:
+            view.evaluate_javascript(code, -1, None, None, None, None)
 
 
 def main() -> int:
     app = Gtk.Application(application_id="ai.freefall.chat")
-    window: dict = {}
+    windows: dict = {}
+    voice: dict = {}
+
+    # Fantum outlives its window: closing the window keeps the tray and the
+    # always-on listening alive; the tray quits for real.
+    app.hold()
 
     def on_activate(application):
         win = Gtk.ApplicationWindow(application=application)
@@ -406,7 +433,6 @@ def main() -> int:
         view = WebKit.WebView()
         settings = view.get_settings()
         settings.set_property("enable-write-console-messages-to-stdout", True)
-        voice = VoiceIO(view)
         manager = view.get_user_content_manager()
         manager.register_script_message_handler("fantum")
 
@@ -416,21 +442,47 @@ def main() -> int:
             except Exception:
                 return
             kind = payload.get("type")
-            if kind == "mic":
-                voice.toggle_mic()
-            elif kind == "mic-stop" and voice.rec is not None:
-                voice.toggle_mic()
-            elif kind == "play":
-                voice.play(str(payload.get("wav", "")))
+            if kind == "play":
+                voice.get("io").play(str(payload.get("wav", "")))
 
         manager.connect("script-message-received::fantum", on_message)
         view.load_html(HTML, "http://fantum.local/")
         win.set_child(view)
+        win.connect("close-request", lambda _w: windows.pop("w", None) or False)
         win.present()
-        window["w"] = win
+        windows["w"] = win
+
+    def get_view():
+        win = windows.get("w")
+        return win.get_child() if win is not None else None
+
+    def on_startup(application):
+        io = VoiceIO(get_view)
+        voice["io"] = io
+
+        def toggle(on):
+            io.set_enabled(on)
+            get_view() and io.push_js("window.__fantumListen(%s)" % ("true" if on else "false"))
+
+        def open_window(_=None):
+            if "w" not in windows:
+                on_activate(application)
+            else:
+                windows["w"].present()
+
+        voice["tray"] = fantum_tray.Tray(
+            "Fantum",
+            MIC_ON_ICON,
+            MIC_OFF_ICON,
+            on_toggle=toggle,
+            on_open=open_window,
+            on_quit=lambda _: application.quit(),
+        )
+        io.set_enabled(True)
 
     app.connect("activate", on_activate)
-    return app.run(None) if not window else 0
+    app.connect("startup", on_startup)
+    return app.run(None)
 
 
 if __name__ == "__main__":

@@ -213,6 +213,31 @@ the pre-fork audit and its GO decision are in
      of kokoro-onnx, `whisper:small`, the Kokoro model files). Already run
      on this machine; models live in `~/.freefall/models`.
 
+10. **Always-on voice with a tray toggle** — user: "there will be no push
+    to talk, it is always on, but we will have a tray icon to toggle between
+    on/off to pause the service when the user wants." The 🎙 push-to-talk
+    button is gone; the microphone listens all the time.
+    - `deploy/fantum-chat.py`: continuous GStreamer capture whose audio is
+      fed to freefall's `EnergyVAD` — imported straight from `src/` (it is
+      pure stdlib, loaded by path because the `freefall.audio` package pull
+      needs httpx, which the system python3 lacks) so window and brain
+      share one VAD. When an utterance ends, the audio goes to the brain as
+      a binary frame exactly like before; while Fantum's own TTS plays, the
+      mic is muted so it never transcribes itself. The header shows a
+      "🎙 listening / paused" state; the window now survives being closed
+      (`app.hold()`), and the tray reopens it.
+    - `deploy/fantum_tray.py` (new): the tray icon — a
+      StatusNotifierItem + com.canonical.dbusmenu implemented directly on
+      the session bus with Gio. Not AppIndicator: libayatana-appindicator
+      drags GTK 3 into the process, and one PyGObject process loads only
+      one Gtk version. The menu has "Open Fantum", a checkable "Voice
+      listening" item (pauses/resumes the microphone; the icon swaps
+      between `microphone-sensitivity-high-symbolic` and
+      `…-muted-symbolic`), and "Quit Fantum". Verified against live KDE:
+      registration, `GetLayout`, simulated `Event` clicks (icon swaps),
+      and the watcher's item list. `python3 deploy/fantum_tray.py` runs it
+      standalone for testing.
+
 ## Not changed yet (plan milestones ahead)
 
 - Phase 3 remainder: RemoteDesktop drive-mode input on the real session
