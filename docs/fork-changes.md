@@ -294,13 +294,47 @@ the pre-fork audit and its GO decision are in
     All-plausible sentences remain an inherent Whisper-on-noise limit; the
     VAD already adapts to the noise floor.
 
+13. **Phase 4: the click-through screen overlay** — guide-mode and
+    inspect annotations now appear on the real desktop:
+    - `clients/linux/src/overlay.rs` (new): one override-redirect, depth-32
+      ARGB window over the X root (so every monitor on X11 and XWayland),
+      with an empty input shape — every click and key passes through. A
+      small software rasterizer (pure, unit-tested) draws circles, arrows,
+      highlight washes and text with straight-alpha blending, uploaded with
+      `XPutImage`; text uses the server font via `ImageText8`. Coordinates
+      are screenshot pixels, scaled to the window from the frame metadata.
+      Without an X connection or a 32-bit ARGB visual there is no overlay
+      and ink is acknowledged as a noop rather than failing the task.
+    - `clients/core`: a fifth backend seam — `Backends.overlay:
+    Option<Box<dyn Overlay>>` (`render`/`clear`; the session owns the TTL
+    bookkeeping and hands the whole current set on every change). The
+    session draws both paths: `ink.draw` events (the inspect highlight, as
+    on macOS: 1200 ms default ttl) and the v1 ink command lines (`circle`,
+    `arrow`, `highlight`/`box`, `clear`, with or without the `ink` prefix —
+    the `LEGACY_KEYS` subset a client without the `draw` capability
+    receives; 5 s ttl). Up to 24 drawings on screen; every drawing clears
+    when the task ends, as on macOS. Ink posts no input and passes no mode
+    gate in any mode.
+    - `clients/core/src/lines.rs`: the v1 ink grammar (the client parser
+    used to reject these lines outright with "unknown verb");
+    `clients/protocol`: `InkDraw` as a parsed `BrainEvent` instead of
+    `Other`.
+    - Tests: geometry and blending (`overlay.rs`, pure), session ink
+    lifecycle (`session_fake.rs::ink_lines_and_events_reach_the_overlay_and_fade`),
+    `FakeOverlay` in the fakes. Verified live on the KDE session: a circle,
+    a highlight wash and an arrow appeared over the desktop and faded on
+    their ttl.
+
 ## Not changed yet (plan milestones ahead)
 
 - Phase 3 remainder: the X11 re-check (drive works on this Wayland
   session; X11 still uses Esc-twice stop).
 - The stop shortcut's KDE key assignment (moot while the tray/chat stop
   is the sanctioned stop; `FREEFALL_STOP_TRIGGER` if ever needed).
-- Phase 4: click-through Linux overlay (`clients/linux/src/overlay.rs`).
+- The full draw grammar beyond the v1 subset (`label`, `card`, `step`,
+  `pen`/`marker`, `answer`, `@id`/`keep` options, `draw.event` feedback):
+  the client does not send the `draw` capability yet, so the brain only
+  sends the legacy subset; the overlay could grow the rest.
 - Phase 6: model comparison / optional DeepSeek planner (note: the local
   `deepseek-v4.1-flash` is text-only; a smaller VLM such as Qwen3-VL-8B
   would be the faster-visual option).

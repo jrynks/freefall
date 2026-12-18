@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, InkItem, Input, Overlay};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -163,6 +163,25 @@ impl FakeInput {
     }
 }
 
+/// Records every render and clear the session asks of the overlay (Phase 4).
+#[derive(Default, Clone)]
+pub struct FakeOverlay {
+    /// Every render: (items, frame_size), oldest first.
+    pub renders: Rc<RefCell<Vec<(Vec<InkItem>, [u32; 2])>>>,
+    pub clears: Rc<RefCell<u32>>,
+}
+
+impl Overlay for FakeOverlay {
+    fn render(&mut self, items: &[InkItem], frame_size: [u32; 2]) -> Result<(), String> {
+        self.renders.borrow_mut().push((items.to_vec(), frame_size));
+        Ok(())
+    }
+    fn clear(&mut self) -> Result<(), String> {
+        *self.clears.borrow_mut() += 1;
+        Ok(())
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct FakeProbe {
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
@@ -185,6 +204,8 @@ pub struct FakeHandles {
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
+    /// The overlay, when the fakes were built with one (Phase 4).
+    pub overlay: Option<FakeOverlay>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -203,6 +224,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     }
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
+    let overlay = FakeOverlay::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
@@ -213,6 +235,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
+        overlay: Some(overlay.clone()),
     };
     (
         Backends {
@@ -220,6 +243,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             ax: Box::new(ax),
             input: Box::new(input),
             probe: Box::new(probe),
+            overlay: Some(Box::new(overlay)),
         },
         handles,
     )

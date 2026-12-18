@@ -90,6 +90,22 @@ pub enum Line {
     NoInput {
         verb: String,
     },
+    /// A v1 ink line (Phase 4): a drawing on the client's overlay, or `clear`.
+    Ink {
+        shape: InkLine,
+    },
+}
+
+/// The v1 drawing grammar a client without the `draw` capability still
+/// receives (docs/draw.md `LEGACY_KEYS`): circle, arrow, highlight/box and
+/// clear, with or without the `ink` prefix. Coordinates are screenshot
+/// pixels like every other line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InkLine {
+    Circle { x: f64, y: f64, r: f64 },
+    Arrow { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Rect { x: f64, y: f64, w: f64, h: f64 },
+    Clear,
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -114,8 +130,31 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Ink { .. })
     }
+}
+
+/// `ink <shape> …` and the bare v1 shape verbs.
+fn ink_shape(verb: &str, toks: &mut dyn Iterator<Item = &str>) -> Result<Line, String> {
+    let f = |t: Option<&str>| int(t).map(|v| v as f64);
+    Ok(match verb {
+        "clear" => Line::Ink { shape: InkLine::Clear },
+        "circle" => Line::Ink {
+            shape: InkLine::Circle { x: f(toks.next())?, y: f(toks.next())?, r: f(toks.next())? },
+        },
+        "arrow" => Line::Ink {
+            shape: InkLine::Arrow {
+                x1: f(toks.next())?,
+                y1: f(toks.next())?,
+                x2: f(toks.next())?,
+                y2: f(toks.next())?,
+            },
+        },
+        "highlight" | "box" | "rect" | "rectangle" => Line::Ink {
+            shape: InkLine::Rect { x: f(toks.next())?, y: f(toks.next())?, w: f(toks.next())?, h: f(toks.next())? },
+        },
+        other => return Err(format!("ink needs a shape: circle, arrow, highlight, clear (got {other:?})")),
+    })
 }
 
 /// Arguments, separated by spaces or commas.
@@ -336,6 +375,8 @@ pub fn parse(line: &str) -> Result<Line, String> {
             Line::Open { target }
         }
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
+        "ink" => ink_shape(toks.next().ok_or("ink needs a shape: circle, arrow, highlight, clear")?, &mut toks)?,
+        "circle" | "arrow" | "highlight" | "box" | "clear" => ink_shape(&verb, &mut toks)?,
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
     })
