@@ -51,6 +51,11 @@ fn digit() -> String {
     format!("(?-i:[{DIGIT}])")
 }
 
+/// `\S`, `\W`, `\D` outside a class: the complement of Python's class.
+fn not_in(class: &str) -> String {
+    format!("(?-i:[^{class}])")
+}
+
 fn boundary() -> String {
     let w = word();
     format!("(?:(?<={w})(?!{w})|(?<!{w})(?={w}))")
@@ -101,9 +106,10 @@ pub fn translate(src: &str, flags: Flags) -> String {
                     'd' => out.push_str(&digit()),
                     'A' => out.push_str("\\A"),
                     'Z' => out.push_str("\\z"),
-                    'D' | 'W' | 'S' | 'B' | 'g' | 'N' => {
-                        panic!("pattern.rs does not translate \\{n} yet")
-                    }
+                    'S' => out.push_str(&not_in(SPACE)),
+                    'W' => out.push_str(&not_in(WORD)),
+                    'D' => out.push_str(&not_in(DIGIT)),
+                    'B' | 'g' | 'N' => panic!("pattern.rs does not translate \\{n} yet"),
                     d if d.is_ascii_digit() => panic!("backreference \\{d}: rewrite it without one"),
                     _ => {
                         out.push('\\');
@@ -276,6 +282,32 @@ mod tests {
         for no in ["~", "@", "\u{ad}", " "] {
             assert!(!re.is_match(no).unwrap(), "{no:?}");
         }
+    }
+
+    #[test]
+    fn complements_follow_pythons_classes() {
+        let m = |p: &str, t: &str| {
+            fancy_regex::Regex::new(&translate(p, Flags::default()))
+                .unwrap()
+                .is_match(t)
+                .unwrap()
+        };
+        // Python's \s has U+001C to U+001F and not U+200B.
+        assert!(m(r"\A\S\z", "a") && m(r"\A\S\z", "\u{200b}"));
+        assert!(!m(r"\A\S\z", " ") && !m(r"\A\S\z", "\u{1c}") && !m(r"\A\S\z", "\u{3000}"));
+        assert!(m(r"\A\W\z", "-") && !m(r"\A\W\z", "_") && !m(r"\A\W\z", "\u{e9}"));
+        assert!(m(r"\A\D\z", "a") && !m(r"\A\D\z", "\u{663}"));
+        // Case-insensitive patterns keep the class exact.
+        let i = Flags {
+            ignore_case: true,
+            ..Flags::default()
+        };
+        assert!(
+            !fancy_regex::Regex::new(&translate(r"\A\S\z", i))
+                .unwrap()
+                .is_match(" ")
+                .unwrap()
+        );
     }
 
     #[test]

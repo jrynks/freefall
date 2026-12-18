@@ -136,15 +136,27 @@ def test_resolver_retries_when_a_changed_frame_arrives(monkeypatch):
         answers = [[], [], [target]]
         query = AsyncMock(side_effect=lambda: answers.pop(0))
         resolver = Resolver(query, None, ring.newest, ring=ring)
+
+        async def waiting_for_a_frame():
+            # Loop turns, not a wall-clock sleep: on Windows a 10 ms sleep can
+            # end within one turn (the clock ticks every 15.6 ms), before the
+            # resolver has run. A push takes the ring's waiters; the resolver
+            # is back to waiting once it has registered again.
+            for _ in range(10_000):
+                if ring._waiters or lookup.done():
+                    return
+                await real_sleep(0)
+            raise AssertionError("the resolver never went back to waiting for a frame")
+
         lookup = asyncio.create_task(resolver.find("Open button", wait_s=30))
-        await real_sleep(0.01)
+        await waiting_for_a_frame()
         assert query.await_count == 1 and not lookup.done()
         ring.push(Frame(screen(1), 64, 40, 0.1, changed=False))  # a heartbeat: no retry
-        await real_sleep(0.01)
-        assert query.await_count == 1
+        await waiting_for_a_frame()
+        assert query.await_count == 1 and not lookup.done()
         ring.push(Frame(screen(2), 64, 40, 0.2))  # the screen changed: look again now
-        await real_sleep(0.01)
-        assert query.await_count == 2
+        await waiting_for_a_frame()
+        assert query.await_count == 2 and not lookup.done()
         ring.push(Frame(screen(3), 64, 40, 0.3))
         found = await asyncio.wait_for(lookup, 1)
         assert found is not None and found.via == "ax" and query.await_count == 3

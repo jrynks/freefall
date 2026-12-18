@@ -136,6 +136,21 @@ def _rust_raw(name: str) -> str:
     return m.group(2)
 
 
+def _rust_str(s: str) -> str:
+    """A Rust string literal: printable ASCII as is, anything else escaped.
+    Same encoding as the fixture generator, kept here so the test runs in a
+    tree without scripts/parity/."""
+    out = []
+    for ch in s:
+        if ch in '\\"':
+            out.append("\\" + ch)
+        elif " " <= ch <= "~":
+            out.append(ch)
+        else:
+            out.append(f"\\u{{{ord(ch):x}}}")
+    return '"' + "".join(out) + '"'
+
+
 def test_the_rust_gate_compiles_the_python_patterns():
     assert _rust_raw("DENY_TEXT") == g.DENY_TEXT.pattern
     assert _rust_raw("WINDOWS_DENY_TEXT") == g.WINDOWS_DENY_TEXT.pattern
@@ -143,6 +158,11 @@ def test_the_rust_gate_compiles_the_python_patterns():
     assert _rust_raw("WINDOWS_DENY_TEXT_V1") == g.WINDOWS_DENY_TEXT_V1.pattern
     assert _rust_raw("WINDOWS_DENY_TEXT_ANYWHERE") == g.WINDOWS_DENY_TEXT_ANYWHERE.pattern
     assert _rust_raw("INVISIBLE_MARKS") == g._INVISIBLE_MARKS
+    # The agent patterns (agent.rs) are exported as escaped string literals.
+    src = PATTERNS.read_text(encoding="utf-8")
+    for name in ("_FREEFALL_AGENT", "_CHECKS_OFF", "_QUOTED", "_COMMAND_END", "_CONTINUATION"):
+        literal = _rust_str(getattr(g, name).pattern)
+        assert f"pub const {name.lstrip('_')}: &str = {literal};" in src, name
 
 
 def _members(ranges) -> set[int]:

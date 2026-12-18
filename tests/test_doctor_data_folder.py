@@ -74,6 +74,9 @@ def test_a_folder_other_users_can_read_is_reported_as_shared(tmp_path):
     assert "shared" in text and "other users can read it" in text
 
 
+# On Windows chmod only sets a folder's read-only attribute, which Windows
+# ignores for folders: files can still be created there, so "writable" is right.
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
 def test_a_folder_that_cannot_be_written_is_reported(tmp_path):
     locked = tmp_path / "data"
     locked.mkdir()
@@ -85,10 +88,22 @@ def test_a_folder_that_cannot_be_written_is_reported(tmp_path):
     assert "not writable" in text
 
 
+def test_a_folder_where_no_file_can_be_created_is_reported(tmp_path, monkeypatch):
+    # The check creates a file, so it holds wherever the refusal comes from:
+    # access rules on Windows, a read-only or full disk anywhere.
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(datadir.tempfile, "mkstemp", refuse)
+    text = joined(datadir.report(tmp_path))
+    assert "not writable (Access is denied)" in text
+
+
 def test_reporting_writes_nothing(tmp_path):
     AppNotes.in_data_dir(tmp_path).add("Mail", "sign with Best, Sam")
     before = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+    mode = stat.S_IMODE(tmp_path.stat().st_mode)
     datadir.report(tmp_path)
     after = {p.name: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
     assert before == after
-    assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o700
+    assert stat.S_IMODE(tmp_path.stat().st_mode) == mode

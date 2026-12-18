@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use freefall_gate::agent::{agent_search, starts_freefall_agent};
 use freefall_gate::deny::{deny_text, normalize_for_deny, windows_asks, windows_deny_text};
 use serde_json::Value;
 
@@ -21,7 +22,8 @@ const CAP_MS: f64 = 15.0;
 /// A search this slow at a small size is exponential: fail before larger ones.
 const ABORT_MS: f64 = 500.0;
 
-/// A deny check: Python deny_text after normalize_for_deny, or windows_deny.
+/// A check: Python deny_text after normalize_for_deny, windows_deny, or the
+/// typed Freefall agent rule.
 type Check = fn(&str) -> bool;
 
 fn ms(check: Check, text: &str, runs: usize) -> f64 {
@@ -61,6 +63,11 @@ fn deny(t: &str) -> bool {
     deny_text(&normalize_for_deny(t))
 }
 
+/// The typed Freefall agent rule (agent.rs): denies or asks, or neither.
+fn agent(t: &str) -> bool {
+    starts_freefall_agent(t).is_some()
+}
+
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -84,10 +91,11 @@ fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
         .map(|v| v.as_u64().unwrap() as usize)
         .collect();
     let cap = data["cap"].as_u64().unwrap() as usize;
-    let checks: [(&str, Check); 3] = [
+    let checks: [(&str, Check); 4] = [
         ("deny", deny),
         ("windows", windows_deny_text),
         ("windows_ask", windows_asks),
+        ("agent", agent),
     ];
     let mut slow = vec![];
     let mut worst = (0.0, String::new());
@@ -126,7 +134,8 @@ fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
     assert!(slow.is_empty(), "{}", slow.join("\n"));
 }
 
-/// The backtrack limit is an error, which denies: none of these may hit it.
+/// The backtrack limit is an error, which denies: none of these may hit it,
+/// in the deny patterns or in the agent patterns (agent.rs).
 #[test]
 fn no_adversarial_repeat_reaches_the_backtrack_limit() {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/backtracking.json");
@@ -140,6 +149,7 @@ fn no_adversarial_repeat_reaches_the_backtrack_limit() {
                 "deny {t:?}"
             );
             assert!(freefall_gate::deny::windows_search(&t).is_ok(), "windows {t:?}");
+            assert!(agent_search(&t).is_ok(), "agent {t:?}");
         }
     }
 }
