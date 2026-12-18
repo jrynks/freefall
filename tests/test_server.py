@@ -413,6 +413,21 @@ def test_chat_endpoint_transcribes_and_speaks_without_a_session(monkeypatch):
         asyncio.run(run())
 
 
+def test_chat_voice_filter_drops_whisper_hallucinations():
+    """With an always-on microphone, Whisper turns room noise into repeated
+    character runs and fixed phrases; those must not become tasks."""
+    from freefall.server import voice
+
+    assert not voice._real_speech("ʕ ʕ ʕ ʕ ʕ ʕ ʕ ʕ ʕ ʕ")
+    assert not voice._real_speech("\u30fc \u30fc \u30fc \u30fc \u30fc \u30fc")
+    assert not voice._real_speech("\u02eb\u02a8\u02eb\u02a8\u02eb\u02a8\u02eb\u02a8")
+    assert not voice._real_speech("Thank you.")
+    assert not voice._real_speech("")
+    assert voice._real_speech("Hello. Can you actually hear me right now?")
+    assert voice._real_speech("Can you respond back to me by saying you suck?")
+    assert voice._real_speech("open firefox")
+
+
 def test_http_auth(monkeypatch):
     import httpx
     import secrets

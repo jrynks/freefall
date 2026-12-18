@@ -130,6 +130,7 @@ const ttsBtn = document.getElementById("tts");
 const bridge = window.webkit.messageHandlers.fantum;
 let ws = null, pending = null, retry = 1000;
 let waitingTranscript = false, waitingSpeak = false, ttsOn = true;
+let watchingTask = null, pollTimer = null;
 
 function add(cls, html) {
   const d = document.createElement("div");
@@ -172,12 +173,59 @@ function connect() {
       if (ttsOn) bridge.postMessage(JSON.stringify({ type: "play", wav: v.wav }));
       return;
     }
+    // A task in flight: run_task answers immediately with {state: active};
+    // the answer itself arrives through the task_status polls below.
+    if (v && v.task_id && watchingTask !== null && v.task_id === watchingTask) {
+      if (v.state === "done" || v.state === "stopped" || v.state === "error") {
+        watchingTask = null;
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        setBusy(null);
+        renderFinal(v);
+      }
+      return;
+    }
+    if (v && v.task_id && (v.state === "active" || v.state === "queued")) {
+      if (pending) { pending.remove(); pending = null; }
+      watchingTask = v.task_id;
+      setBusy("working…");
+      add("sys", "▶ Fantum is working on it — I will report when it is done.");
+      pollTask(v.task_id);
+      return;
+    }
     if (pending) { pending.remove(); pending = null; }
     setBusy(null);
     if (r.offline) { add("sys", "no screen session: is fantum-capture running?"); return; }
     if (r.error) { add("err", esc(r.error)); say(r.error); return; }
     render(r.value);
   };
+}
+
+// run_task is asynchronous: poll task_status until the task ends, then show
+// and read out its notes and outcome.
+function pollTask(id) {
+  const started = Date.now();
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (!ws || ws.readyState !== 1) return;
+    if (Date.now() - started > 900000) {
+      clearInterval(pollTimer); pollTimer = null; watchingTask = null;
+      setBusy(null); add("sys", "that task is taking a long time");
+      return;
+    }
+    ws.send(JSON.stringify({ op: "task_status", id }));
+  }, 2500);
+}
+
+function renderFinal(v) {
+  const title = v.title ? "\u201c" + v.title + "\u201d" : "the task";
+  let out;
+  if (v.state === "done") out = "✔ Done: " + esc(title);
+  else if (v.state === "stopped") out = "■ Stopped: " + esc(title);
+  else out = esc(title) + " — " + esc(String(v.state || "finished"));
+  for (const n of v.notes || []) out += "\n• " + esc(String(n && n.text != null ? n.text : n));
+  if (v.outcome && v.outcome !== "completed") out += "\n(" + esc(v.outcome) + ")";
+  add("fantum", out);
+  say(v);
 }
 
 // Collect the readable part of a reply and hand it to Kokoro.
@@ -190,6 +238,7 @@ function say(value) {
     for (const a of value) { grab(a && a.question); grab(a && a.answer); }
   } else if (typeof value === "object") {
     if (Array.isArray(value.said)) for (const s of value.said) grab(s && (s.text ?? s));
+    if (Array.isArray(value.notes)) for (const n of value.notes) grab(n && (n.text != null ? n.text : n));
     else if (typeof value.text === "string") grab(value.text);
   }
   if (!parts.length) return;

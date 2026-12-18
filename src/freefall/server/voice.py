@@ -56,9 +56,42 @@ def stt_problem() -> str | None:
     return local_speech.problem(STT_SPEC)
 
 
+# Whisper hallucinates these on near-silence and room noise; with an
+# always-on microphone they would otherwise become tasks of their own.
+_HALLUCINATIONS = frozenset(
+    {
+        "thank you.", "thank you", "thanks.", "thanks",
+        "thanks for watching.", "thank you for watching.",
+        "you.", ".", "...", "bye.", "bye",
+    }
+)
+
+
+def _real_speech(text: str) -> bool:
+    """False for Whisper's noise hallucinations: repeated-character runs
+    (\u0295\u0295\u0295, \u2014\u2014\u2014, \u02eb\u02a8\u02eb\u02a8) and the fixed phrases above.
+    Real sentences never put one character above a third of their letters,
+    and never use fewer than three distinct ones."""
+    t = text.strip()
+    if not t or t.lower().rstrip(".!? ") in _HALLUCINATIONS:
+        return False
+    letters = [c for c in t if not c.isspace()]
+    if len(letters) < 3:
+        return False
+    counts: dict[str, int] = {}
+    for c in letters:
+        counts[c] = counts.get(c, 0) + 1
+    if len(counts) < 3 and len(letters) >= 8:
+        return False
+    return max(counts.values()) / len(letters) <= 0.35
+
+
 def transcribe(pcm: bytes, rate: int = local_speech.RATE) -> str:
-    """Whisper transcript of one utterance of 16-bit mono PCM (blocking)."""
-    return local_speech._run(STT_SPEC, pcm, rate)
+    """Whisper transcript of one utterance of 16-bit mono PCM (blocking).
+    Noise hallucinations come back as the empty string, which the chat
+    window drops."""
+    text = local_speech._run(STT_SPEC, pcm, rate)
+    return text if _real_speech(text) else ""
 
 
 _kokoro_engine = None
