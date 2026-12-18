@@ -83,10 +83,44 @@ pub trait Input {
     }
 }
 
+/// One drawing on the screen overlay (Phase 4). Coordinates are pixels of
+/// the screenshot frame `frame_size` says; the overlay backend scales them
+/// to its own window. `text` is set only for the `text` shape.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InkShape {
+    Circle { cx: f64, cy: f64, r: f64 },
+    Rect { x: f64, y: f64, w: f64, h: f64 },
+    Arrow { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Text { x: f64, y: f64, text: String },
+}
+
+/// A drawing plus its optional colour (a `#RRGGBB[AA]` hex string or a name
+/// from the brain's palette; None picks the backend's default).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InkItem {
+    pub shape: InkShape,
+    pub color: Option<String>,
+}
+
+/// The click-through drawing surface (Phase 4, docs/draw.md v1 subset).
+/// The session owns the TTL bookkeeping: it hands the whole current set of
+/// drawings to `render` whenever anything changes or expires, so the
+/// backend keeps no state beyond the window itself.
+pub trait Overlay {
+    /// Redraw the overlay with exactly these drawings; `frame_size` is the
+    /// pixel size the coordinates are in.
+    fn render(&mut self, items: &[InkItem], frame_size: [u32; 2]) -> Result<(), String>;
+    /// Erase everything (the window stays mapped, still click-through).
+    fn clear(&mut self) -> Result<(), String>;
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    /// Fantum fork: the screen overlay for drawings. None where the desktop
+    /// offers no click-through surface (then ink is acknowledged as noop).
+    pub overlay: Option<Box<dyn Overlay>>,
 }

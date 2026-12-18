@@ -153,6 +153,59 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
 }
 
 #[test]
+fn ink_lines_and_events_reach_the_overlay_and_fade() {
+    // Phase 4: v1 ink command lines and ink.draw events draw on the overlay,
+    // in every mode, post no input, expire on their ttl and clear at task end.
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "i1", "line": "circle 640 360 80", "frame_seq": 1},
+            {"cmd_id": "i2", "line": "ink arrow 10 10 200 200", "frame_seq": 1},
+            {"cmd_id": "i3", "line": "highlight 4 10 80 16", "frame_seq": 1}
+        ]),
+    );
+    for row in &r {
+        assert_eq!(row["ok"], true, "{r:?}");
+        assert_eq!(row["observed"]["via"], json!("overlay"), "{r:?}");
+    }
+    let ov = h.overlay.as_ref().expect("the fakes carry an overlay");
+    let renders = ov.renders.borrow();
+    let (items, frame) = renders.last().unwrap();
+    assert_eq!(items.len(), 3, "{renders:?}");
+    assert_eq!(*frame, [1280u32, 800], "the frame's pixels, as sent");
+    assert_eq!(
+        items[0].shape,
+        freefall_client_core::backend::InkShape::Circle { cx: 640.0, cy: 360.0, r: 80.0 }
+    );
+    drop(renders);
+
+    // An ink.draw event (the inspect highlight) joins the set with its ttl.
+    brain.say(
+        ev::INK_DRAW,
+        json!({"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}, "color": "#4285ff", "ttl_ms": 30}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(ov.renders.borrow().last().unwrap().0.len(), 4);
+    // The ttl is over: the next pump drops it and redraws the rest.
+    std::thread::sleep(Duration::from_millis(40));
+    c.pump(T).unwrap();
+    let renders = ov.renders.borrow();
+    assert_eq!(renders.last().unwrap().0.len(), 3, "the expired rect faded");
+    drop(renders);
+
+    // The task ending clears every drawing (macOS does the same).
+    brain.say(ev::LABEL_UPDATED, json!({"label": "Listening"}));
+    c.pump(T).unwrap();
+    assert_eq!(*ov.clears.borrow(), 1);
+    assert!(h.posted.borrow().is_empty(), "ink posts no input");
+}
+
+#[test]
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());

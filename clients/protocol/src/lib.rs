@@ -423,6 +423,21 @@ pub struct AxQuery {
     pub app: Option<String>,
 }
 
+/// One drawing the brain asks the client to show on its overlay
+/// (`ink.draw`, x-draw in the protocol document). Fantum fork (Phase 4):
+/// the Linux client draws these; `params` carries the shape's numbers
+/// (`x`,`y`,`w`,`h` or `x1`,`y1`,`x2`,`y2` or `r`) and, for `text`, `text`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InkDraw {
+    pub shape: String,
+    #[serde(default)]
+    pub params: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
     pub task_id: Value,
@@ -441,6 +456,7 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    InkDraw(InkDraw),
     Other(String),
 }
 
@@ -469,6 +485,7 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

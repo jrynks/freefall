@@ -42,6 +42,8 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
+pub mod overlay;
+#[cfg(target_os = "linux")]
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
@@ -296,6 +298,7 @@ mod linux {
                         ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
+                        overlay: overlay_on_x11(),
                     },
                     target,
                     monitor,
@@ -338,11 +341,27 @@ mod linux {
                         ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
+                        // The overlay draws through XWayland; without a DISPLAY
+                        // there is no surface and ink is acknowledged as noop.
+                        overlay: overlay_on_x11(),
                     },
                     target,
                     monitor,
                     monitor_error,
                 })
+            }
+        }
+    }
+
+    /// Phase 4: the click-through drawing surface. None when the desktop
+    /// offers no X connection or no ARGB visual; ink is then acknowledged as
+    /// a noop rather than failing the task.
+    pub fn overlay_on_x11() -> Option<Box<dyn freefall_client_core::backend::Overlay>> {
+        match overlay::X11Overlay::connect() {
+            Ok(o) => Some(Box::new(o)),
+            Err(err) => {
+                eprintln!("freefall: no screen overlay ({err}); drawings stay in the log only");
+                None
             }
         }
     }

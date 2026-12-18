@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
-use crate::lines::{self, Line};
+use crate::backend::{AxAction, Backends, InkItem, InkShape};
+use crate::lines::{self, InkLine, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
@@ -94,6 +94,13 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 const KEEP_FRAMES: usize = 256;
 const KEEP_TABLES: usize = 8;
 
+/// Phase 4 overlay limits (the protocol's on-screen cap) and the default
+/// life of a drawing: an `ink.draw` event without a ttl lives 1200 ms (as on
+/// macOS), a v1 ink command line lives 5 s, then fades on its own.
+const INK_MAX_ON_SCREEN: usize = 24;
+const INK_DRAW_DEFAULT_TTL: Duration = Duration::from_millis(1200);
+const COMMAND_INK_TTL: Duration = Duration::from_secs(5);
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -157,6 +164,10 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// Phase 4: drawings on the overlay with their expiry (`None`: until
+    /// cleared or the task ends), and the frame size their coordinates are in.
+    ink: Vec<(InkItem, Option<Instant>)>,
+    ink_frame: [u32; 2],
 }
 
 impl<T: Transport> Client<T> {
@@ -186,7 +197,119 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            ink: Vec::new(),
+            ink_frame: [0, 0],
         }
+    }
+
+    // ------------------------------------------------------------ overlay ink
+
+    /// Put a drawing on the overlay until `until` (None: until cleared),
+    /// dropping the oldest past the on-screen cap. A client without an
+    /// overlay keeps nothing and the drawing is acknowledged as a noop.
+    fn add_ink(&mut self, item: InkItem, until: Option<Instant>) -> Result<bool, String> {
+        self.expire_ink()?;
+        if self.b.overlay.is_none() {
+            return Ok(false);
+        }
+        self.ink.push((item, until));
+        while self.ink.len() > INK_MAX_ON_SCREEN {
+            self.ink.remove(0);
+        }
+        self.render_ink()
+    }
+
+    fn render_ink(&mut self) -> Result<bool, String> {
+        match self.b.overlay.as_mut() {
+            Some(o) => {
+                let items: Vec<InkItem> = self.ink.iter().map(|(i, _)| i.clone()).collect();
+                o.render(&items, self.ink_frame)?;
+                Ok(!items.is_empty())
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Drop expired drawings; redraw when any went away. True: the overlay changed.
+    fn expire_ink(&mut self) -> Result<bool, String> {
+        let now = Instant::now();
+        let before = self.ink.len();
+        self.ink.retain(|(_, until)| until.map_or(true, |u| u > now));
+        if self.ink.len() != before {
+            self.render_ink()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Erase every drawing (task end, `ink clear`, the brain's `clear`).
+    fn clear_ink(&mut self) -> Result<(), String> {
+        self.ink.clear();
+        match self.b.overlay.as_mut() {
+            Some(o) => o.clear(),
+            None => Ok(()),
+        }
+    }
+
+    /// An `ink.draw` event from the server (the inspect highlight, live
+    /// marks). Unknown shapes are ignored, as an overlay cannot draw them.
+    fn on_ink_draw(&mut self, i: &InkDraw) -> Result<(), String> {
+        let num = |k: &str| i.params.get(k).and_then(|v| v.as_f64());
+        let shape = match i.shape.as_str() {
+            "clear" => return self.clear_ink(),
+            "circle" => match (num("x"), num("y"), num("r")) {
+                (Some(x), Some(y), Some(r)) => InkShape::Circle { cx: x, cy: y, r },
+                _ => return Ok(()),
+            },
+            "rect" | "highlight" | "box" => match (num("x"), num("y"), num("w"), num("h")) {
+                (Some(x), Some(y), Some(w), Some(h)) => InkShape::Rect { x, y, w, h },
+                _ => return Ok(()),
+            },
+            "arrow" | "line" => match (num("x1"), num("y1"), num("x2"), num("y2")) {
+                (Some(x1), Some(y1), Some(x2), Some(y2)) => InkShape::Arrow { x1, y1, x2, y2 },
+                _ => return Ok(()),
+            },
+            "text" => match (num("x"), num("y"), i.params.get("text").and_then(|v| v.as_str())) {
+                (Some(x), Some(y), Some(t)) => InkShape::Text { x, y, text: t.to_string() },
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let ttl = i.ttl_ms.map(Duration::from_millis).unwrap_or(INK_DRAW_DEFAULT_TTL);
+        self.add_ink(InkItem { shape, color: i.color.clone() }, Some(Instant::now() + ttl))?;
+        Ok(())
+    }
+
+    /// A v1 ink command line. Returns the wire result.
+    fn run_ink(&mut self, shape: &InkLine) -> Result<Value, String> {
+        match shape {
+            InkLine::Clear => {
+                self.clear_ink()?;
+                return Ok(json!({ "via": if self.b.overlay.is_some() { "overlay" } else { "noop" } }));
+            }
+            InkLine::Circle { x, y, r } => self.add_ink(
+                InkItem {
+                    shape: InkShape::Circle { cx: *x, cy: *y, r: *r },
+                    color: None,
+                },
+                Some(Instant::now() + COMMAND_INK_TTL),
+            ),
+            InkLine::Arrow { x1, y1, x2, y2 } => self.add_ink(
+                InkItem {
+                    shape: InkShape::Arrow { x1: *x1, y1: *y1, x2: *x2, y2: *y2 },
+                    color: None,
+                },
+                Some(Instant::now() + COMMAND_INK_TTL),
+            ),
+            InkLine::Rect { x, y, w, h } => self.add_ink(
+                InkItem {
+                    shape: InkShape::Rect { x: *x, y: *y, w: *w, h: *h },
+                    color: None,
+                },
+                Some(Instant::now() + COMMAND_INK_TTL),
+            ),
+        }?;
+        Ok(json!({ "via": if self.b.overlay.is_some() { "overlay" } else { "noop" } }))
     }
 
     pub fn now(&self) -> f64 {
@@ -341,6 +464,8 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
+        // Phase 4: ink coordinates are pixels of this frame.
+        self.ink_frame = size;
         self.frames.push_back((
             seq,
             Mapping {
@@ -402,14 +527,20 @@ impl<T: Transport> Client<T> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let text = match self.t.recv(timeout)? {
-            // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            // Only when nothing has arrived: a stop already sent comes first,
+            // and any drawing whose ttl is over fades now (Phase 4).
+            None => {
+                self.expire_ink()?;
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
         self.handle(&event)?;
+        // Phase 4: drawings fade on their own; the pump is the session's clock.
+        self.expire_ink()?;
         Ok(Some(event))
     }
 
@@ -420,9 +551,11 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
+                    // Phase 4: the task's drawings go with it (macOS clears too).
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    self.clear_ink()?;
                 }
                 self.labels.push(l.label.clone());
             }
@@ -466,6 +599,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::InkDraw(i) => self.on_ink_draw(i)?,
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -531,6 +665,11 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        // Phase 4: a v1 ink line draws on the overlay; it posts no input and
+        // passes no mode gate (a drawing is not an action), in every mode.
+        if let Line::Ink { shape } = &line {
+            return self.run_ink(shape);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
