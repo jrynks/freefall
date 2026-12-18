@@ -297,3 +297,22 @@ A steady sound well below the speech, held for a while, now ends the request.
 - `scroll+fan` endpoint p50: none before, 820 ms now.
 - `scroll+fan` no end: 30/30 before, 0/30 now.
 - `trailing` cut off early: 0/30 before, 0/30 now.
+
+## Live drive benchmarks on the Fantum machine (Phase 6)
+
+2026-12-18, KDE Wayland session, CPU-only box (no GPU), real ScreenCast
+capture and RemoteDesktop input, through the chat websocket's `run_task`
+with a `provider` override. Four tasks: move the pointer to the center,
+top-left and bottom-right of the screen, then name the window in front.
+Success = the task reaches `done`; a `done/needs_input` counts as done.
+
+| Planner | Success | Median task | Mean task | Notes |
+|---|---:|---:|---:|---|
+| `lmstudio:qwen4-35b-a3b-abliterated-ud` | 4/4 | 14.0 s | 11.5 s | ~5 s inference per turn, converges in 1–2 turns; read the window title correctly |
+| `lmstudio:qwen/qwen3-vl-8b` | 1/4 | 8.0 s | 6.5 s | ~0.3 s per turn, but repeats the same `move` line for all 10 turns and never emits `done`; hallucinated the window title |
+
+The plan's latency targets (under 2 s to the first action and under 1.5 s
+per step with the small model) are goals, not pass/fail gates. Qwen3-VL-8B
+meets the per-step budget on CPU but fails visual grounding and task
+termination on this list; the 35B stays the planner. Rerun with
+`/tmp/ff_bench.py [provider]` (4-task list against `ws://127.0.0.1:18767/v1/chat`).
