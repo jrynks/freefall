@@ -101,6 +101,25 @@ const INK_MAX_ON_SCREEN: usize = 24;
 const INK_DRAW_DEFAULT_TTL: Duration = Duration::from_millis(1200);
 const COMMAND_INK_TTL: Duration = Duration::from_secs(5);
 
+/// The activity badge (the Phase 4 overlay): while the brain plans or the
+/// client runs commands, a coloured dot and a short label sit in the top
+/// right corner of the screen, and disappear when the task ends or the user
+/// stops the session. Amber while thinking, green while acting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Thinking,
+    Working,
+}
+
+impl Status {
+    fn badge(self) -> (&'static str, &'static str) {
+        match self {
+            Status::Thinking => ("#F2A93B", "Fantum is thinking..."),
+            Status::Working => ("#3FB950", "Fantum is working..."),
+        }
+    }
+}
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -168,6 +187,8 @@ pub struct Client<T: Transport> {
     /// cleared or the task ends), and the frame size their coordinates are in.
     ink: Vec<(InkItem, Option<Instant>)>,
     ink_frame: [u32; 2],
+    /// The activity badge, while the session is busy (see [`Status`]).
+    status: Option<Status>,
 }
 
 impl<T: Transport> Client<T> {
@@ -199,6 +220,7 @@ impl<T: Transport> Client<T> {
             refusals: Vec::new(),
             ink: Vec::new(),
             ink_frame: [0, 0],
+            status: None,
         }
     }
 
@@ -219,15 +241,54 @@ impl<T: Transport> Client<T> {
         self.render_ink()
     }
 
+    /// The activity badge: a coloured dot with a label to its left, in the
+    /// top right corner of the current frame. Empty until a frame size is
+    /// known, so a badge never lands at a guessed position.
+    fn status_items(&self) -> Vec<InkItem> {
+        let Some(status) = self.status else { return Vec::new() };
+        let [w, h] = self.ink_frame;
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let (color, text) = status.badge();
+        // A rough server-font width (~8 px per character) so the label sits
+        // left of the dot without measuring it.
+        let x_text = ((w as f64) - 48.0 - (text.len() as f64) * 8.0).max(8.0);
+        let color = Some(color.to_string());
+        vec![
+            InkItem {
+                shape: InkShape::Text { x: x_text, y: 22.0, text: text.to_string() },
+                color: color.clone(),
+            },
+            InkItem {
+                shape: InkShape::Circle { cx: (w as f64) - 28.0, cy: 30.0, r: 9.0 },
+                color,
+            },
+        ]
+    }
+
     fn render_ink(&mut self) -> Result<bool, String> {
+        let mut items: Vec<InkItem> = self.ink.iter().map(|(i, _)| i.clone()).collect();
+        items.extend(self.status_items());
         match self.b.overlay.as_mut() {
             Some(o) => {
-                let items: Vec<InkItem> = self.ink.iter().map(|(i, _)| i.clone()).collect();
                 o.render(&items, self.ink_frame)?;
                 Ok(!items.is_empty())
             }
             None => Ok(false),
         }
+    }
+
+    /// Show or update the activity badge (the brain's labels and the command
+    /// queue drive it; [`Self::clear_status`] takes it down).
+    fn set_status(&mut self, status: Status) -> Result<(), String> {
+        self.status = Some(status);
+        self.render_ink()?;
+        Ok(())
+    }
+
+    fn clear_status(&mut self) {
+        self.status = None;
     }
 
     /// Drop expired drawings; redraw when any went away. True: the overlay changed.
@@ -464,8 +525,13 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
-        // Phase 4: ink coordinates are pixels of this frame.
+        // Phase 4: ink coordinates are pixels of this frame. A badge drawn
+        // before the first frame lands at the new size right away.
+        let resized = self.ink_frame != size;
         self.ink_frame = size;
+        if resized && self.status.is_some() {
+            self.render_ink()?;
+        }
         self.frames.push_back((
             seq,
             Mapping {
@@ -551,17 +617,22 @@ impl<T: Transport> Client<T> {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
-                    // Phase 4: the task's drawings go with it (macOS clears too).
+                    // Phase 4: the task's drawings go with it (macOS clears too),
+                    // and so does the activity badge.
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    self.clear_status();
                     self.clear_ink()?;
+                } else if l.label.as_str() == "Thinking" {
+                    self.set_status(Status::Thinking)?;
                 }
                 self.labels.push(l.label.clone());
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                self.set_status(Status::Working)?;
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
@@ -877,6 +948,7 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                self.clear_status();
                 NackScope::Escape
             }
         };
