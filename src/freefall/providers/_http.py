@@ -45,8 +45,38 @@ def _origin(url: str) -> str:
     return f"{target.scheme}://{target.netloc.decode('ascii')}"
 
 
+# Offline core (fork): config.load_config turns this on for FREEFALL_OFFLINE=1.
+# Every pooled client then refuses an origin that is not on this computer, so
+# a hardcoded default URL can never dial out silently.
+_offline = False
+
+
+def set_offline(enabled: bool) -> None:
+    global _offline
+    _offline = enabled
+
+
+def is_offline() -> bool:
+    return _offline
+
+
+def check_offline_url(url: str) -> None:
+    """Raise ProviderError when offline mode is on and `url` leaves the computer."""
+    if not _offline or not url:
+        return
+    try:
+        host = httpx.URL(url).host
+    except Exception:
+        host = None
+    if not host or not _is_loopback(host):
+        raise ProviderError(
+            "offline mode (FREEFALL_OFFLINE=1): this run only talks to servers on this computer"
+        )
+
+
 def client(base_url: str = "") -> httpx.AsyncClient:
     """One pooled client per base URL and event loop so TLS sessions are reused."""
+    check_offline_url(base_url)
     loop = asyncio.get_running_loop()
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:

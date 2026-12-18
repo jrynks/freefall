@@ -987,6 +987,18 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
+    # MCP tool servers (fork, offline Skydive clone): the planner writes
+    # `call server.tool {json}` lines and the brain runs the tool here.
+    from .mcp_client import McpHub, parse_servers
+
+    mcp_servers = parse_servers(cfg.mcp, offline=cfg.offline)
+    mcp_hub = McpHub(mcp_servers) if mcp_servers else None
+    if mcp_hub is not None:
+        out(
+            "mcp servers: "
+            + ", ".join(f"{s.name} ({s.transport}{', online' if s.network == 'online' else ''})" for s in mcp_servers)
+        )
+
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -1000,6 +1012,7 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        mcp=mcp_hub,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
@@ -1929,8 +1942,39 @@ def cmd_mcp(args):
     run(args.http)
 
 
+def _offline_requested(args) -> bool:
+    """True when the offline core (fork) is on: FREEFALL_OFFLINE or the config file.
+
+    Read defensively: the administrative commands below run without a config
+    of their own, and a broken config must not hide the refusal.
+    """
+    raw = os.environ.get("FREEFALL_OFFLINE", "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    try:
+        return bool(_config_from_args(args).offline)
+    except Exception:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Offline core (fork): the network commands refuse instead of dialing out.
+    name = getattr(args.func, "__name__", "")
+    if _offline_requested(args) and (
+        name == "cmd_update"
+        or name == "cmd_models"
+        or (name == "cmd_speech_model" and getattr(args, "action", "") == "install")
+    ):
+        what = {"cmd_update": "update checks", "cmd_models": "the model catalog"}.get(
+            name, "speech-model downloads"
+        )
+        print(
+            f"error: offline mode (FREEFALL_OFFLINE=1 or offline = true): {what} need the "
+            "internet and are disabled",
+            file=sys.stderr,
+        )
+        return 1
     try:
         return int(args.func(args) or 0)
     except ConfigError as exc:

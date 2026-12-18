@@ -319,6 +319,120 @@ def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
         asyncio.run(run())
 
 
+def test_chat_endpoint_answers_and_reports_offline(monkeypatch):
+    """The Fantum chat window's surface: one JSON op per message, answered
+    per message. With no app session holding the screen it says offline;
+    unknown ops are refused; the chat page's origin is accepted while other
+    browser origins are not."""
+    from pathlib import Path
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve as listen
+    from websockets.exceptions import InvalidStatus
+    from freefall import server
+
+    async def run():
+        ready = asyncio.get_running_loop().create_future()
+
+        @asynccontextmanager
+        async def capture_port(*args, **kwargs):
+            async with listen(*args, **kwargs) as listener:
+                ready.set_result(listener.sockets[0].getsockname()[1])
+                yield listener
+
+        monkeypatch.setattr(server, "listen", capture_port)
+        monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "test.sock")
+        task = asyncio.create_task(server.serve("127.0.0.1", 0, Config()))
+        try:
+            port = await asyncio.wait_for(ready, 5)
+            async with connect(f"ws://127.0.0.1:{port}/v1/chat", origin=server.CHAT_PAGE_ORIGIN, proxy=None) as ws:
+                await ws.send('{"op": "tasks"}')
+                assert json.loads(await ws.recv()) == {"offline": True}
+                await ws.send('{"op": "observe"}')
+                assert json.loads(await ws.recv()) == {"offline": True}
+                await ws.send('{"op": "nope"}')
+                assert "unknown operation" in json.loads(await ws.recv())["error"]
+                await ws.send("not json")
+                assert "error" in json.loads(await ws.recv())
+            with pytest.raises(InvalidStatus):
+                await connect(f"ws://127.0.0.1:{port}/v1/chat", origin="https://example.invalid", proxy=None)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with socket_dir() as directory:
+        asyncio.run(run())
+
+
+def test_chat_endpoint_transcribes_and_speaks_without_a_session(monkeypatch):
+    """The voice exceptions to the offline rule: a binary frame is one
+    utterance and {"op": "speak"} synthesizes a reply; both are answered
+    even while no app session holds the screen. The model layer is stubbed,
+    so this tests the wiring, not the models."""
+    import base64
+    from pathlib import Path
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve as listen
+    from freefall import server
+    from freefall.server import voice
+
+    monkeypatch.setattr(voice, "preload", lambda: None)
+    monkeypatch.setattr(voice, "transcribe", lambda pcm, rate=16000: "open the browser")
+    monkeypatch.setattr(voice, "speak", lambda text: (b"RIFF-fake-wav", 24000))
+
+    async def run():
+        ready = asyncio.get_running_loop().create_future()
+
+        @asynccontextmanager
+        async def capture_port(*args, **kwargs):
+            async with listen(*args, **kwargs) as listener:
+                ready.set_result(listener.sockets[0].getsockname()[1])
+                yield listener
+
+        monkeypatch.setattr(server, "listen", capture_port)
+        monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "test.sock")
+        task = asyncio.create_task(server.serve("127.0.0.1", 0, Config()))
+        try:
+            port = await asyncio.wait_for(ready, 5)
+            async with connect(f"ws://127.0.0.1:{port}/v1/chat", origin=server.CHAT_PAGE_ORIGIN, proxy=None) as ws:
+                await ws.send(b"\x00\x01" * 1600)  # 0.1 s of silence at 16 kHz
+                assert json.loads(await ws.recv()) == {"value": {"transcript": "open the browser"}}
+                await ws.send('{"op": "speak", "text": "hello"}')
+                answer = json.loads(await ws.recv())["value"]
+                assert answer["rate"] == 24000
+                assert base64.b64decode(answer["wav"]) == b"RIFF-fake-wav"
+                await ws.send('{"op": "speak"}')
+                assert "text" in json.loads(await ws.recv())["error"]
+                # Ordinary ops keep the offline rule.
+                await ws.send('{"op": "tasks"}')
+                assert json.loads(await ws.recv()) == {"offline": True}
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with socket_dir() as directory:
+        asyncio.run(run())
+
+
+def test_chat_voice_filter_drops_whisper_hallucinations():
+    """With an always-on microphone, Whisper turns room noise into repeated
+    character runs and fixed phrases; those must not become tasks."""
+    from freefall.server import voice
+
+    assert not voice._real_speech("ʕ ʕ ʕ ʕ ʕ ʕ ʕ ʕ ʕ ʕ")
+    assert not voice._real_speech("\u30fc \u30fc \u30fc \u30fc \u30fc \u30fc")
+    assert not voice._real_speech("\u02eb\u02a8\u02eb\u02a8\u02eb\u02a8\u02eb\u02a8")
+    assert not voice._real_speech("Thank you.")
+    assert not voice._real_speech("")
+    # The plausible encyclopaedia sentence Whisper invents over room noise:
+    # one content word repeated is the tell.
+    assert not voice._real_speech("The city of the city is a city with a population of over 50,000.")
+    assert not voice._real_speech("The end. The end. This is the end of the file.")
+    assert voice._real_speech("click the ok button and then press ok twice")
+    assert voice._real_speech("Hello. Can you actually hear me right now?")
+    assert voice._real_speech("Can you respond back to me by saying you suck?")
+    assert voice._real_speech("open firefox")
+
+
 def test_http_auth(monkeypatch):
     import httpx
     import secrets

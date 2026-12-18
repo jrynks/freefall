@@ -1,0 +1,24 @@
+# Fantum: the self-contained chat window (offline Skydive clone).
+# A GTK4+WebKit window whose page talks to the fantum-brain service over its
+# /v1/chat websocket: type a task, Fantum runs it on the resident screen
+# session; the 👁 button pulls a fresh screenshot.
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/fantum-chat.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fantum-chat.service
+# Needs the desktop session environment (the systemd user manager inherits
+# it from the KDE session) and the system python3 with gi + WebKit 6.0.
+[Unit]
+Description=Fantum chat window
+Documentation=file:///home/jrynx/Documents/GitHub/Fantum/freefall/docs/fork-changes.md
+After=fantum-brain.service fantum-capture.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/jrynx/Documents/GitHub/Fantum/freefall/deploy/fantum-chat.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

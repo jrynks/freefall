@@ -90,10 +90,15 @@ pub struct Real {
 }
 
 /// Acting modes need a way for the user to stop the agent.
+/// Fantum fork: drive mode is always on (see docs/fork-changes.md), and
+/// stopping it means the tray toggle or `{"op":"stop"}` on the chat socket,
+/// so a missing bound stop shortcut no longer refuses drive mode. On this
+/// Wayland desktop KWin binds no keys to the client's stop shortcut, and the
+/// user explicitly chose not to rely on a hotkey.
 pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<ChannelMonitor, String> {
     match monitor {
         Some(m) => Ok(m),
-        None if mode.posts_nothing() => Ok(ChannelMonitor::idle()),
+        None if mode.posts_nothing() || mode == Mode::Drive => Ok(ChannelMonitor::idle()),
         None => Err(format!(
             "{} mode needs a way to stop the agent (Esc twice on X11, a bound stop shortcut on Wayland), and none is available",
             mode.as_str()
@@ -195,7 +200,8 @@ pub fn main() -> i32 {
     // A run without --text only checks the connection: it builds no screen
     // backend at all (on Wayland that would open the screen-share dialog and
     // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
+    // --keep is the exception: the resident session needs real frames.
+    let result = if a.fake || (a.text.is_none() && !a.keep) {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
@@ -304,7 +310,16 @@ mod linux {
                     _ => None,
                 };
                 let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
-                let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
+                // One PipeWire connection per stream: full screen streams
+                // every monitor, and each gets its own frame source.
+                let fd: std::os::fd::OwnedFd = session.fd.take().ok_or("no PipeWire remote")?.into();
+                let mut frames = Vec::new();
+                for s in session.streams.iter() {
+                    let dup = fd
+                        .try_clone()
+                        .map_err(|e| format!("pipewire remote fd: {e}"))?;
+                    frames.push((s.clone(), frame_source(dup, s)?));
+                }
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
@@ -353,15 +368,15 @@ mod linux {
 
     #[cfg(feature = "pipewire")]
     fn frame_source(
-        fd: zbus::zvariant::OwnedFd,
+        fd: std::os::fd::OwnedFd,
         stream: &crate::portal::Stream,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
-        Ok(Box::new(pw::PipeWireFrames::start(fd, stream)?))
+        Ok(Box::new(pw::PipeWireFrames::start(fd.into(), stream)?))
     }
 
     #[cfg(not(feature = "pipewire"))]
     fn frame_source(
-        _fd: zbus::zvariant::OwnedFd,
+        _fd: std::os::fd::OwnedFd,
         _stream: &crate::portal::Stream,
     ) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
         Err("this build has no PipeWire support (Wayland capture); rebuild with --features pipewire".into())

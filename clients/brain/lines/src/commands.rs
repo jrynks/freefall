@@ -20,7 +20,7 @@ use crate::links::link_error;
 
 pub const VERBS: &[&str] = &[
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "inspect", "say", "done",
-    "task", "note", "point", "focus", "open", "ink", "copy",
+    "task", "note", "point", "focus", "open", "ink", "copy", "call",
 ];
 pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("doubleclick", "double"),
@@ -47,6 +47,7 @@ pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_POINT_CHARS: usize = 200;
 pub const MAX_OPEN_CHARS: usize = 200;
 pub const MAX_LABEL_CHARS: usize = 120;
+pub const MAX_CALL_ARGS_CHARS: usize = 4_000;
 pub const MAX_ELEMENT_ID: i64 = 100_000;
 pub const GRID: i64 = 1000;
 pub const NAME_KEYS: &[&str] = &["title", "label", "placeholder", "help", "id"];
@@ -167,6 +168,7 @@ pub(crate) struct Res {
     pub click_count: PyRe,
     pub task_id: PyRe,
     pub fence_tag: PyRe,
+    pub call_target: PyRe,
 }
 
 const NUM: &str = r"-?\d+(?:\.\d+)?";
@@ -187,6 +189,7 @@ pub(crate) fn res() -> &'static Res {
             point: PyRe::new(&format!(r"({NUM})[\s,]+({NUM})(.*)$"), dotall),
             sep: PyRe::plain(r"[\s,]+"),
             click_count: PyRe::plain(r"x[1-3]"),
+            call_target: PyRe::new(r"^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\s*(\{.*\})?\s*$", dotall),
             task_id: PyRe::plain(r"[0-9]{1,18}"),
             fence_tag: PyRe::plain(r"[A-Za-z0-9_-]+"),
         }
@@ -561,6 +564,46 @@ pub fn parse_line(
             }
         }
         return Some(Parsed::Command(Command::new(&verb, args! {"text" => t}, raw, index)));
+    }
+
+    if verb == "call" {
+        // `call server.tool {"arg": ...}`: one tool of an MCP server (port
+        // of commands.py). The brain runs it; the arguments are data.
+        let Some(cm) = r.call_target.match_(&rest) else {
+            return if first_upper(&verb_word) {
+                None // "Call the API when it is ready" is prose, not a command
+            } else {
+                bad("call needs server.tool: call server.tool {\"arg\": ...}".into())
+            }
+        };
+        let server = group(&cm, 1).to_string();
+        let tool = group(&cm, 2).to_string();
+        let args_text = strip(group(&cm, 3)).to_string();
+        let mut args = Map::new();
+        if !args_text.is_empty() {
+            if len(&args_text) > MAX_CALL_ARGS_CHARS {
+                return bad(format!("call arguments longer than {MAX_CALL_ARGS_CHARS} chars"));
+            }
+            match serde_json::from_str::<Value>(&args_text) {
+                Ok(Value::Object(obj)) => args = obj,
+                Ok(_) => {
+                    return bad(
+                        "call arguments must be a JSON object: call server.tool {\"arg\": ...}".into(),
+                    );
+                }
+                Err(_) => {
+                    return bad(
+                        "call arguments must be a JSON object: call server.tool {\"arg\": ...}".into(),
+                    );
+                }
+            }
+        }
+        return Some(Parsed::Command(Command::new(
+            "call",
+            args! {"server" => server, "tool" => tool, "args" => Value::Object(args)},
+            raw,
+            index,
+        )));
     }
 
     let tokens: Vec<&str> = r.sep.split(&rest).into_iter().filter(|t| !t.is_empty()).collect();

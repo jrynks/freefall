@@ -52,6 +52,16 @@ pub fn is_xtest_device(name: &str) -> bool {
 pub const STOP_SHORTCUT_ID: &str = "freefall-stop";
 pub const STOP_SHORTCUT_TRIGGER: &str = "LOGO+Escape";
 
+/// The stop shortcut the client asks the compositor to bind (fork: the
+/// default collides with desktop shortcuts, e.g. KDE binds Super+Esc to
+/// System Monitor and the compositor keeps the press). FREEFALL_STOP_TRIGGER
+/// names another one, in the portal's syntax ("LOGO+Space", "Control+Alt+Z").
+pub fn stop_trigger(env: Option<String>) -> String {
+    env.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| STOP_SHORTCUT_TRIGGER.into())
+}
+
 /// What the OS side sends to the session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Signal {
@@ -179,6 +189,13 @@ impl ChannelMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stop_trigger_defaults_and_can_be_overridden() {
+        assert_eq!(stop_trigger(None), "LOGO+Escape");
+        assert_eq!(stop_trigger(Some("  ".into())), "LOGO+Escape");
+        assert_eq!(stop_trigger(Some(" LOGO+Space ".into())), "LOGO+Space");
+    }
 
     #[test]
     fn the_portal_app_id_defaults_and_can_be_overridden() {
