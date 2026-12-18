@@ -10,6 +10,11 @@ decider = "local"
 offline = true
 stt = "off"
 
+# Fantum always acts: the resident capture client (--keep) runs in drive mode
+# and carries the user's --yes consent, but it is not the app that started the
+# brain, so the brain must allow its drive request (config.py drive_allowed).
+drive_allowed = true
+
 # The planner spends most of each turn on hidden reasoning; none is faster
 # and enough for command lines (measured 2026-12-17: 59 -> 0 reasoning
 # tokens on the same request).

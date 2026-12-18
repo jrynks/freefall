@@ -12,7 +12,11 @@
 #   systemctl --user enable --now fantum-capture.service
 # The first start opens the portal's screen-share dialog once (KDE asks per
 # launch unless the portal offers "always allow"); --yes skips the terminal
-# consent question, which a service has no terminal for.
+# consent question, which a service has no terminal for. --yes is also the
+# drive-mode consent and pre-approves the safety gate's confirmations: there
+# is no terminal or dialog to answer them in an always-on deployment.
+# --mode drive makes tasks actually act (click, type, press) instead of being
+# recorded; without it the session plans everything and touches nothing.
 # Needs the desktop session environment (WAYLAND_DISPLAY, DBUS): the systemd
 # user manager inherits it from the KDE session.
 [Unit]
@@ -23,7 +27,7 @@ After=fantum-brain.service
 [Service]
 Type=simple
 WorkingDirectory=/home/jrynx/Documents/GitHub/Fantum/freefall
-ExecStart=/home/jrynx/Documents/GitHub/Fantum/freefall/clients/target/release/freefall-linux --keep --brain ws://127.0.0.1:18767/v1/session --max-width 1280 --yes
+ExecStart=/home/jrynx/Documents/GitHub/Fantum/freefall/clients/target/release/freefall-linux --keep --mode drive --brain ws://127.0.0.1:18767/v1/session --max-width 1280 --yes
 Restart=on-failure
 RestartSec=3
 

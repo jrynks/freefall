@@ -21,8 +21,10 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import threading
 import wave
+from collections import Counter
 from pathlib import Path
 
 from freefall.audio import local_speech
@@ -66,12 +68,26 @@ _HALLUCINATIONS = frozenset(
     }
 )
 
+# Function words excluded from the repetition check: a real command may
+# repeat one of these ("click the ok button and press ok"), a hallucination
+# repeats a content word instead.
+_STOPWORDS = frozenset(
+    """a an the and or but of at by for from in into is it its of on or so
+    that the this to was were will with over than then there their them
+    they be been being am are has have had do does did would could should
+    may might can shall not no yes""".split()
+)
+
 
 def _real_speech(text: str) -> bool:
     """False for Whisper's noise hallucinations: repeated-character runs
-    (\u0295\u0295\u0295, \u2014\u2014\u2014, \u02eb\u02a8\u02eb\u02a8) and the fixed phrases above.
+    (\u0295\u0295\u0295, \u2014\u2014\u2014, \u02eb\u02a8\u02eb\u02a8), the fixed phrases above, and
+    the plausible encyclopaedia sentences Whisper invents over steady room
+    noise, whose tell is one content word repeated: "The city of the city is
+    a city with a population of over 50,000.".
     Real sentences never put one character above a third of their letters,
-    and never use fewer than three distinct ones."""
+    never use fewer than three distinct ones, and never repeat one content
+    word in fewer than five of their words."""
     t = text.strip()
     if not t or t.lower().rstrip(".!? ") in _HALLUCINATIONS:
         return False
@@ -83,7 +99,16 @@ def _real_speech(text: str) -> bool:
         counts[c] = counts.get(c, 0) + 1
     if len(counts) < 3 and len(letters) >= 8:
         return False
-    return max(counts.values()) / len(letters) <= 0.35
+    if max(counts.values()) / len(letters) > 0.35:
+        return False
+    # Word-level: a content word repeated three times in six words is the
+    # degenerate-repetition hallucination, not a command or a question.
+    words = [w for w in re.findall(r"[a-z0-9']+", t.lower()) if w not in _STOPWORDS]
+    if len(words) >= 4:
+        top = Counter(words).most_common(1)[0]
+        if top[1] >= 3 and top[1] / len(words) >= 0.22:
+            return False
+    return True
 
 
 def transcribe(pcm: bytes, rate: int = local_speech.RATE) -> str:

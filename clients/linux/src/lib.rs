@@ -90,10 +90,15 @@ pub struct Real {
 }
 
 /// Acting modes need a way for the user to stop the agent.
+/// Fantum fork: drive mode is always on (see docs/fork-changes.md), and
+/// stopping it means the tray toggle or `{"op":"stop"}` on the chat socket,
+/// so a missing bound stop shortcut no longer refuses drive mode. On this
+/// Wayland desktop KWin binds no keys to the client's stop shortcut, and the
+/// user explicitly chose not to rely on a hotkey.
 pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<ChannelMonitor, String> {
     match monitor {
         Some(m) => Ok(m),
-        None if mode.posts_nothing() => Ok(ChannelMonitor::idle()),
+        None if mode.posts_nothing() || mode == Mode::Drive => Ok(ChannelMonitor::idle()),
         None => Err(format!(
             "{} mode needs a way to stop the agent (Esc twice on X11, a bound stop shortcut on Wayland), and none is available",
             mode.as_str()

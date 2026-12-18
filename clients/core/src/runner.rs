@@ -9,7 +9,8 @@
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A headless client denies every confirmation; `--yes` pre-accepts
+//! them, and it is also the drive-mode consent (drive needs `--yes`).
 
 use std::time::{Duration, Instant};
 
@@ -68,16 +69,15 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive mode needs an explicit yes: the headless client has no consent
+    // dialog, so `--yes` is the consent (it pre-accepts confirmations too).
+    // Checked after the loop: the flag may come in any order.
+    // TODO(drive): the #55 review's drive fixes (held keys released on Esc
+    // twice, takeover, cut-short SendInput and exit, keys refused outside the
+    // target in Private mode) are built and tested with fakes; they have run
+    // on Linux via the RemoteDesktop portal, not on Windows yet.
+    if a.mode == Mode::Drive && !a.yes {
+        return Err("drive mode acts on this computer: add --yes to consent".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -90,7 +90,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--keep] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--keep] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -224,6 +224,15 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive {
+        // --yes is the drive consent (parse_args refused drive without it).
+        cfg.drive_consent = a.yes;
+    }
+    if a.yes {
+        // A headless run has no terminal to answer confirmations in: the
+        // user pre-accepted them, so the safety gate's asks are approved.
+        cfg.confirm = crate::safety::ConfirmPolicy::Approve;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -862,14 +871,19 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_needs_yes() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
+        // Drive needs an explicit consent; --yes in any order works.
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let drive = parse_args(&s(&["--mode", "drive", "--yes"])).unwrap();
+        assert_eq!(drive.mode, Mode::Drive);
+        let drive = parse_args(&s(&["--yes", "--mode", "drive"])).unwrap();
+        assert_eq!(drive.mode, Mode::Drive);
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

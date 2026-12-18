@@ -85,7 +85,13 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+/// Frame mappings the client keeps for commands planned from older frames.
+/// Fantum fork: a local model can take tens of seconds per turn (public runs
+/// measured ~19 s of inference), and frames arrive about once a second, so a
+/// 16-frame ring evicted the planned frame before its commands were
+/// dispatched ("no_frame_mapping"). The mapping is a few dozen bytes, so a
+/// large ring is cheap; 256 covers ~4 minutes at 1 frame/s.
+const KEEP_FRAMES: usize = 256;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =

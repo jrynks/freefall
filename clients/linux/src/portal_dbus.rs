@@ -201,6 +201,10 @@ impl Portal {
         const SC: &str = "org.freedesktop.portal.ScreenCast";
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
         // Full screen: every monitor, and remembered for later launches.
+        // A RemoteDesktop session cannot persist (the portal refuses
+        // persist_mode on one), so drive mode replays the stored restore
+        // data instead: the first launch shows the picker once, and every
+        // later launch — including this client's restarts — is silent.
         let remember = !private && !remote;
         let session = self.create_session(if remote { RD } else { SC })?;
         let handle = ObjectPath::from(&session);
@@ -220,12 +224,14 @@ impl Portal {
             if with_cursor {
                 o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
             }
+            if let Some(rd) = load_restore_data() {
+                // Restore the last pick without a dialog even when the
+                // session cannot persist (drive mode).
+                o.insert("restore_data", Value::from(rd));
+            }
             if remember {
                 // 2: persist until explicitly revoked.
                 o.insert("persist_mode", Value::from(2u32));
-                if let Some(rd) = load_restore_data() {
-                    o.insert("restore_data", Value::from(rd));
-                }
             }
             self.request(SC, "SelectSources", &token, &(&handle, o))
         };
@@ -245,9 +251,10 @@ impl Portal {
         }
         let mut streams = vec![first];
         streams.extend(all);
-        if remember && let Some(rd) = results.get("restore_data") {
+        if let Some(rd) = results.get("restore_data") {
             // The portal hands back its saved pick; keep it verbatim so the
-            // next launch skips the dialog.
+            // next launch skips the dialog (drive sessions cannot persist,
+            // so this file is their only memory).
             let _ = save_restore_data(rd);
         }
         let fd: OwnedFd = self

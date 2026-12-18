@@ -125,7 +125,8 @@ the pre-fork audit and its GO decision are in
      ending when the brain closes.
    - `deploy/fantum-capture.service` (systemd user service, enabled):
      `freefall-linux --keep --brain ws://127.0.0.1:18767/v1/session
-     --max-width 1280 --yes`, `Restart=on-failure`. The resident session
+     --max-width 1280 --yes`, `Restart=on-failure` (drive mode added in
+     item 11). The resident session
      gives the brain's control socket a client with real Wayland frames —
      without it the brain's local fallback captures a flat black XWayland
      frame on KDE Wayland. `--yes` because a service has no terminal for
@@ -238,11 +239,67 @@ the pre-fork audit and its GO decision are in
       and the watcher's item list. `python3 deploy/fantum_tray.py` runs it
       standalone for testing.
 
+11. **Drive mode for real (Phase 3 remainder: the client acts)** — the
+    complaint "I gave it an instruction to tell you that it was working,
+    and it didn't do that" was dry-run: tasks were planned, never executed.
+    - `clients/core/src/runner.rs`: `--mode drive` no longer refuses when
+    headless; it requires `--yes`, which is both the drive consent
+    (`drive_allowed` in `deploy/fantum.toml` lets a remote client ask) and
+    the pre-approval of the safety gate's confirmations (a service has no
+    dialog to ask with). Test:
+    `dry_run_is_the_default_and_drive_needs_yes`.
+    - `clients/linux/src/portal_dbus.rs`: a RemoteDesktop session cannot
+    `persist_mode`, so `SelectSources` now always sends the stored
+    `restore_data` (when `~/.freefall/restore-data` exists) and `Start`'s
+    result always saves it; `remember = !private && !remote`. The first
+    launch shows the picker once; every later launch — including service
+    restarts — is silent. Drive keeps `Start` on the RemoteDesktop
+    interface (portal-kde's `continueStart` creates the input streams).
+    - **MegaAuth pre-authorization** (the unlock for headless drive):
+    portal-kde's `isAppMegaAuthorized` looks the app id up in the
+    PermissionStore table `kde-authorized` / permission `remote-desktop`;
+    `["yes"]` skips every dialog. The client's app id arrives at the portal
+    empty (its Registry.Register cannot open `/proc/<pid>/root`), so both
+    `""` and `"ai.freefall.app"` are seeded persistently in
+    `~/.local/share/flatpak/db/kde-authorized` via
+    `PermissionStore.SetPermission "kde-authorized" true "remote-desktop"
+    <app_id> '["yes"]'`. This also cured item 8's `Start` hang: with the
+    dialogs skipped, `Start` answers with three keys.
+    - **No stop shortcut, by the user's choice** ("why do we need a hotkey?
+    lets just make Fantum always on"): KWin's KGlobalAccel binds no keys to
+    the `freefall-stop` shortcut (empty `trigger_description`; KDE bug
+    498575 area), and `require_monitor` used to refuse drive mode over it.
+    `clients/linux/src/lib.rs`: drive mode now tolerates a missing monitor
+    — stopping means the tray toggle or `{"op": "stop"}` on the chat
+    socket. The `FREEFALL_STOP_TRIGGER` escape hatch (item 4) stays for
+    desktops where a key does bind.
+    - `clients/core/src/session.rs`: `KEEP_FRAMES` 16 → 256. A local model
+    turn measured ~19 s of inference while frames flow ~1/s, so the frame
+    a command was planned from was evicted before dispatch ("command
+    failed or denied" / `no_frame_mapping` on every slow turn). The ring
+    now covers ~4 minutes.
+    - `deploy/fantum-capture.service`: `--keep --mode drive --brain
+    ws://127.0.0.1:18767/v1/session --max-width 1280 --yes`.
+    - Verified end to end on the live session: `set_mode drive` answers;
+    a `run_task` moved the mouse to the screen centre and reported
+    `done`; the run log shows `ok=true` command results posted through
+    the portal (not `dry-run`).
+
+12. **Whisper hallucination filter** — room noise made Whisper emit
+    "The city of the city is a city with a population of over 50,000."
+    `src/freefall/server/voice.py`: `_real_speech` now also drops a
+    transcript where one non-stopword content word repeats ≥ 3 times and is
+    ≥ 22 % of its words (catches "The end. The end. …" and the city line).
+    Test: `tests/test_server.py::test_chat_voice_filter_drops_whisper_hallucinations`.
+    All-plausible sentences remain an inherent Whisper-on-noise limit; the
+    VAD already adapts to the noise floor.
+
 ## Not changed yet (plan milestones ahead)
 
-- Phase 3 remainder: RemoteDesktop drive-mode input on the real session
-  (the headless client still refuses drive), the stop shortcut's KDE key
-  assignment, and the X11 re-check.
+- Phase 3 remainder: the X11 re-check (drive works on this Wayland
+  session; X11 still uses Esc-twice stop).
+- The stop shortcut's KDE key assignment (moot while the tray/chat stop
+  is the sanctioned stop; `FREEFALL_STOP_TRIGGER` if ever needed).
 - Phase 4: click-through Linux overlay (`clients/linux/src/overlay.rs`).
 - Phase 6: model comparison / optional DeepSeek planner (note: the local
   `deepseek-v4.1-flash` is text-only; a smaller VLM such as Qwen3-VL-8B

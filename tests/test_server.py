@@ -423,6 +423,11 @@ def test_chat_voice_filter_drops_whisper_hallucinations():
     assert not voice._real_speech("\u02eb\u02a8\u02eb\u02a8\u02eb\u02a8\u02eb\u02a8")
     assert not voice._real_speech("Thank you.")
     assert not voice._real_speech("")
+    # The plausible encyclopaedia sentence Whisper invents over room noise:
+    # one content word repeated is the tell.
+    assert not voice._real_speech("The city of the city is a city with a population of over 50,000.")
+    assert not voice._real_speech("The end. The end. This is the end of the file.")
+    assert voice._real_speech("click the ok button and then press ok twice")
     assert voice._real_speech("Hello. Can you actually hear me right now?")
     assert voice._real_speech("Can you respond back to me by saying you suck?")
     assert voice._real_speech("open firefox")
