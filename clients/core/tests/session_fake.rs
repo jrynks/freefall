@@ -176,7 +176,8 @@ fn ink_lines_and_events_reach_the_overlay_and_fade() {
     let ov = h.overlay.as_ref().expect("the fakes carry an overlay");
     let renders = ov.renders.borrow();
     let (items, frame) = renders.last().unwrap();
-    assert_eq!(items.len(), 3, "{renders:?}");
+    // The three ink lines plus the working badge the Commands event raised.
+    assert_eq!(items.len(), 5, "{renders:?}");
     assert_eq!(*frame, [1280u32, 800], "the frame's pixels, as sent");
     assert_eq!(
         items[0].shape,
@@ -190,12 +191,12 @@ fn ink_lines_and_events_reach_the_overlay_and_fade() {
         json!({"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}, "color": "#4285ff", "ttl_ms": 30}),
     );
     c.pump(T).unwrap();
-    assert_eq!(ov.renders.borrow().last().unwrap().0.len(), 4);
+    assert_eq!(ov.renders.borrow().last().unwrap().0.len(), 6);
     // The ttl is over: the next pump drops it and redraws the rest.
     std::thread::sleep(Duration::from_millis(40));
     c.pump(T).unwrap();
     let renders = ov.renders.borrow();
-    assert_eq!(renders.last().unwrap().0.len(), 3, "the expired rect faded");
+    assert_eq!(renders.last().unwrap().0.len(), 5, "the expired rect faded");
     drop(renders);
 
     // The task ending clears every drawing (macOS does the same).
@@ -203,6 +204,64 @@ fn ink_lines_and_events_reach_the_overlay_and_fade() {
     c.pump(T).unwrap();
     assert_eq!(*ov.clears.borrow(), 1);
     assert!(h.posted.borrow().is_empty(), "ink posts no input");
+}
+
+#[test]
+fn the_status_badge_tracks_thinking_and_working_and_clears_at_task_end() {
+    // The activity badge: the brain's "Thinking" label and arriving commands
+    // put a coloured dot + label on the overlay; the task ending clears it.
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let ov = h.overlay.as_ref().expect("the fakes carry an overlay");
+
+    brain.say(ev::LABEL_UPDATED, json!({"label": "Thinking"}));
+    c.pump(T).unwrap();
+    let (items, frame) = ov.renders.borrow().last().unwrap().clone();
+    assert_eq!(frame, [1280u32, 800]);
+    assert_eq!(items.len(), 2, "{items:?}");
+    let text = items
+        .iter()
+        .find_map(|i| match &i.shape {
+            freefall_client_core::backend::InkShape::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a label next to the dot");
+    assert_eq!(text, "Fantum is thinking...");
+    assert_eq!(items[1].color.as_deref(), Some("#F2A93B"), "amber while thinking");
+
+    // Commands arriving flip the badge to the working state.
+    command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "w1", "line": "click 640 360", "frame_seq": 1}]),
+    );
+    let (items, _) = ov.renders.borrow().last().unwrap().clone();
+    let text = items
+        .iter()
+        .find_map(|i| match &i.shape {
+            freefall_client_core::backend::InkShape::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a label next to the dot");
+    assert_eq!(text, "Fantum is working...");
+
+    // The task ending takes the badge down with the drawings.
+    brain.say(ev::LABEL_UPDATED, json!({"label": "Listening"}));
+    c.pump(T).unwrap();
+    assert_eq!(*ov.clears.borrow(), 1);
+    let before = ov.renders.borrow().len();
+    // A later ink.draw event redraws without the badge: the status is gone
+    // (a new Commands batch would legitimately bring it back).
+    brain.say(
+        ev::INK_DRAW,
+        json!({"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}}),
+    );
+    c.pump(T).unwrap();
+    let (items, _) = ov.renders.borrow().last().unwrap().clone();
+    assert_eq!(items.len(), 1, "only the rect, no badge: {items:?}");
+    assert!(ov.renders.borrow().len() > before);
 }
 
 #[test]

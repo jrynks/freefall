@@ -350,6 +350,40 @@ the pre-fork audit and its GO decision are in
       tasks degrade to max-turns instead of failing fast. Detecting it needs
       input-effect verification, not D-Bus errors.
 
+15. **On-screen activity badge + three overlay fixes** — the user asked
+    for a visual indicator that Fantum is thinking or actively working;
+    the tray icon and chat are not always on screen, so the badge rides
+    the existing click-through overlay.
+    - `clients/core/src/session.rs`: a `Status` (Thinking / Working)
+    whose `badge()` picks the colour and label (amber `#F2A93B`
+    "Fantum is thinking…" while the brain infers, green `#3FB950`
+    "Fantum is working…" once commands flow). The badge is a dot plus a
+    text item in the top-right corner of the current frame, drawn after
+    the ink on every render; the brain's `Listening`/`Paused` labels and
+    an Esc-twice kill clear it. No brain changes: it is driven purely by
+    events the client already receives.
+    - `clients/linux/src/overlay.rs` (X11, pre-existing bugs surfaced by
+      the badge): (a) creating the ARGB override-redirect window failed
+      with `BadMatch` on XWayland — a child whose depth differs from its
+      parent must pass both `CWColormap` and `CWBorderPixel`, so the
+      overlay now allocates its own colormap (`AllocNone` visual) and
+      sets it; (b) `paint()` divided frame coordinates by the frame size
+      and then multiplied by the window scale again, landing shapes at
+      the square of the offset whenever `--max-width` shrank the frame
+      (the badge dot landed at x≈5008 of 5120) — now a single scale;
+      (c) `Argb::disk()` iterated the x range on the y axis and vice
+      versa, so every disc whose centre sat far from the x=y diagonal
+      was silently empty (ink circles near the diagonal hid it; the
+      badge dot at the top-right corner made it total) — the loop bounds
+      are fixed and a regression test draws a circle off the diagonal.
+    - Tests: badge state machine
+      (`session_fake.rs::the_status_badge_tracks_thinking_and_working_and_clears_at_task_end`),
+      single-scale paint
+      (`overlay.rs::paint_scales_frame_pixels_to_the_window`), off-diagonal
+      circle (`overlay.rs::a_circle_off_the_diagonal_still_draws`).
+      Verified live: the amber badge appears during planning, turns green
+      when drive commands flow, and clears at task end.
+
 ## Not changed yet (plan milestones ahead)
 
 - Phase 3 remainder: the X11 re-check (drive works on this Wayland

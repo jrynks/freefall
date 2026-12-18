@@ -157,8 +157,11 @@ impl Argb {
         let ri = r.ceil() as i64;
         let ci = cx.floor() as i64;
         let cj = cy.floor() as i64;
-        for j in ci - ri..=ci + ri {
-            for k in cj - ri..=cj + ri {
+        // `j` walks the y axis around `cy` and `k` walks the x axis around
+        // `cx`; they were swapped, which silently emptied every disc whose
+        // centre sat far from the x=y diagonal (e.g. the status badge dot).
+        for j in cj - ri..=cj + ri {
+            for k in ci - ri..=ci + ri {
                 let dx = k as f64 + 0.5 - cx;
                 let dy = j as f64 + 0.5 - cy;
                 if dx * dx + dy * dy <= r * r + r * 0.5 {
@@ -239,11 +242,14 @@ impl Argb {
 pub fn paint(argb: &mut Argb, item: &InkItem, frame_size: [u32; 2], sx: f64, sy: f64) {
     let color = parse_color(item.color.as_deref());
     let (fw, fh) = (frame_size[0].max(1) as f64, frame_size[1].max(1) as f64);
-    let map = |x: f64, y: f64| (x / fw * argb.width as f64 * sx, y / fh * argb.height as f64 * sy);
+    // `sx`/`sy` already carry the frame-to-window scale; dividing by the
+    // frame size again landed shapes at the square of the offset whenever
+    // the frame was smaller than the screen (e.g. --max-width).
+    let map = |x: f64, y: f64| (x * sx, y * sy);
     match &item.shape {
         InkShape::Circle { cx, cy, r } => {
             let (x, y) = map(*cx, *cy);
-            let rr = r / fw * argb.width as f64 * sx;
+            let rr = r * sx;
             argb.circle(x, y, rr.max(1.0), LINE_WIDTH, color);
         }
         InkShape::Rect { x, y, w, h } => {
@@ -298,6 +304,14 @@ impl X11Overlay {
             })
             .map(|v| (v.visual_id, v.red_mask, v.green_mask, v.blue_mask))
             .ok_or("no 32-bit ARGB visual: the overlay needs one to stay click-through")?;
+        // A window whose depth differs from its parent's must bring its own
+        // colormap and set a border pixel, or Xorg answers CreateWindow with
+        // BadMatch (dix/window.c: the CWColormap and CWBorderPixel rules).
+        let colormap = conn.generate_id().map_err(e)?;
+        conn.create_colormap(xproto::ColormapAlloc::NONE, colormap, root, visual_id)
+            .map_err(e)?
+            .check()
+            .map_err(e)?;
         let window = conn.generate_id().map_err(e)?;
         conn.create_window(
             32,
@@ -313,7 +327,8 @@ impl X11Overlay {
             &CreateWindowAux::new()
                 .override_redirect(1u32)
                 .background_pixel(0)
-                .border_pixel(0),
+                .border_pixel(0)
+                .colormap(colormap),
         )
         .map_err(e)?
         .check()
@@ -523,10 +538,36 @@ mod tests {
             },
             color: None,
         };
-        paint(&mut a, &item, [64, 40], 1.0, 1.0);
+        // `render` passes the frame-to-window scale (128/64 = 2 here).
+        paint(&mut a, &item, [64, 40], 2.0, 2.0);
         // The wash covers doubled coordinates (32, 20) to (72, 40).
         assert_eq!((a.px[30 * 128 + 50] >> 24) & 0xff, FILL_ALPHA as u32);
         assert_eq!(a.px[5 * 128 + 5], 0, "outside the rect stays clear");
+    }
+
+    #[test]
+    fn a_circle_off_the_diagonal_still_draws() {
+        // Regression: the disc loop bounds used to be swapped (x range on
+        // the y axis and vice versa), which emptied any circle whose centre
+        // sat far from x=y — e.g. the status badge dot at the top right.
+        let mut a = Argb::new(64, 64, 0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
+        let item = InkItem {
+            shape: InkShape::Circle {
+                cx: 40.0,
+                cy: 8.0,
+                r: 6.0,
+            },
+            color: Some("#f2a93b".to_string()),
+        };
+        paint(&mut a, &item, [64, 64], 1.0, 1.0);
+        // The ring must paint pixels around the centre, not vanish.
+        let near_centre = a.px
+            [8 * 64 + 40..8 * 64 + 41]
+            .iter()
+            .chain(a.px[2 * 64 + 34..2 * 64 + 46].iter())
+            .chain(a.px[14 * 64 + 34..14 * 64 + 46].iter())
+            .any(|&p| p & 0x00ff_ffff != 0);
+        assert!(near_centre, "the circle outline drew off the diagonal");
     }
 
     #[test]
