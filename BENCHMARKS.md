@@ -314,5 +314,8 @@ Success = the task reaches `done`; a `done/needs_input` counts as done.
 The plan's latency targets (under 2 s to the first action and under 1.5 s
 per step with the small model) are goals, not pass/fail gates. Qwen3-VL-8B
 meets the per-step budget on CPU but fails visual grounding and task
-termination on this list; the 35B stays the planner. Rerun with
-`/tmp/ff_bench.py [provider]` (4-task list against `ws://127.0.0.1:18767/v1/chat`).
+termination on this list. **Decision (the user: quality over speed):** the
+35B stays the planner in `deploy/fantum.toml`; revisit a smaller model
+only if one both converges like the 35B and beats its per-turn latency.
+Rerun with `/tmp/ff_bench.py [provider]` (4-task list against
+`ws://127.0.0.1:18767/v1/chat`).

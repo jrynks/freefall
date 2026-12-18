@@ -364,4 +364,4 @@ the pre-fork audit and its GO decision are in
   `deepseek-v4.1-flash` is text-only). The model comparison itself is done:
   see `BENCHMARKS.md` ("Live drive benchmarks on the Fantum machine") —
   Qwen4-35B-A3B-abliterated-UD 4/4 vs Qwen3-VL-8B 1/4 on the same task
-  list; the 35B stays the planner.
+  list. The user chose quality over speed: the 35B stays the planner.
