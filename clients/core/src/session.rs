@@ -12,7 +12,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends, InkItem, InkShape};
-use crate::lines::{self, InkLine, Line};
+use crate::draw::{self, DrawShape, DrawSpec};
+use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
@@ -96,10 +97,44 @@ const KEEP_TABLES: usize = 8;
 
 /// Phase 4 overlay limits (the protocol's on-screen cap) and the default
 /// life of a drawing: an `ink.draw` event without a ttl lives 1200 ms (as on
-/// macOS), a v1 ink command line lives 5 s, then fades on its own.
-const INK_MAX_ON_SCREEN: usize = 24;
+/// macOS); a draw line lives `limits::LIFE_SECS`, then fades on its own
+/// unless it carries `keep` (an answer card never fades).
+const INK_MAX_ON_SCREEN: usize = draw::limits::MAX_ON_SCREEN;
 const INK_DRAW_DEFAULT_TTL: Duration = Duration::from_millis(1200);
-const COMMAND_INK_TTL: Duration = Duration::from_secs(5);
+const DRAW_LIFE: Duration = Duration::from_secs(draw::limits::LIFE_SECS);
+
+/// One drawing on the overlay: the item to render, its `@id` for replacement
+/// and erasure, and when it goes away (None: kept until erased or cleared).
+struct Drawing {
+    item: InkItem,
+    id: Option<String>,
+    until: Option<Instant>,
+}
+
+/// Whether a drawing touches an `erase X Y W H` region (approximate: its
+/// bounding primitives intersect the rect, as on macOS).
+fn ink_touches(shape: &InkShape, x: f64, y: f64, w: f64, h: f64) -> bool {
+    let inside = |px: f64, py: f64| px >= x && px <= x + w && py >= y && py <= y + h;
+    match shape {
+        InkShape::Circle { cx, cy, r } => {
+            let nx = cx.clamp(x, x + w);
+            let ny = cy.clamp(y, y + h);
+            (cx - nx).powi(2) + (cy - ny).powi(2) <= r * r
+        }
+        InkShape::Rect { x: rx, y: ry, w: rw, h: rh }
+        | InkShape::Ellipse { x: rx, y: ry, w: rw, h: rh } => {
+            *rx < x + w && *rx + *rw > x && *ry < y + h && *ry + *rh > y
+        }
+        InkShape::Line { x1, y1, x2, y2 } | InkShape::Arrow { x1, y1, x2, y2 } => {
+            inside(*x1, *y1) || inside(*x2, *y2)
+        }
+        InkShape::Polyline { points } => points.iter().any(|[px, py]| inside(*px, *py)),
+        InkShape::Text { x: tx, y: ty, text } => {
+            let tw = text.chars().count() as f64 * 8.0;
+            *tx + tw >= x && *tx <= x + w && *ty >= y - 14.0 && *ty <= y + h + 6.0
+        }
+    }
+}
 
 /// The activity badge (the Phase 4 overlay): while the brain plans or the
 /// client runs commands, a coloured dot and a short label sit in the top
@@ -185,7 +220,7 @@ pub struct Client<T: Transport> {
     refusals: Vec<InputRefusal>,
     /// Phase 4: drawings on the overlay with their expiry (`None`: until
     /// cleared or the task ends), and the frame size their coordinates are in.
-    ink: Vec<(InkItem, Option<Instant>)>,
+    ink: Vec<Drawing>,
     ink_frame: [u32; 2],
     /// The activity badge, while the session is busy (see [`Status`]).
     status: Option<Status>,
@@ -234,11 +269,42 @@ impl<T: Transport> Client<T> {
         if self.b.overlay.is_none() {
             return Ok(false);
         }
-        self.ink.push((item, until));
-        while self.ink.len() > INK_MAX_ON_SCREEN {
-            self.ink.remove(0);
-        }
+        self.ink.push(Drawing {
+            item,
+            id: None,
+            until,
+        });
+        self.evict_over_cap();
         self.render_ink()
+    }
+
+    /// Put a whole drawn group (a card is a wash plus text) on the overlay
+    /// under one `@id`: a later line with the same id replaces the group.
+    fn add_drawings(
+        &mut self,
+        items: Vec<InkItem>,
+        id: Option<String>,
+        until: Option<Instant>,
+    ) -> Result<(), String> {
+        self.expire_ink()?;
+        if self.b.overlay.is_none() {
+            return Ok(());
+        }
+        if let Some(id) = &id {
+            self.ink.retain(|d| d.id.as_deref() != Some(id.as_str()));
+        }
+        self.ink.extend(items.into_iter().map(|item| Drawing { item, id: id.clone(), until }));
+        self.evict_over_cap();
+        self.render_ink()?;
+        Ok(())
+    }
+
+    /// Drop the oldest drawing that is not kept until the set fits the cap.
+    fn evict_over_cap(&mut self) {
+        while self.ink.len() > INK_MAX_ON_SCREEN {
+            let idx = self.ink.iter().position(|d| d.until.is_some()).unwrap_or(0);
+            self.ink.remove(idx);
+        }
     }
 
     /// The activity badge: a coloured dot with a label to its left, in the
@@ -259,16 +325,18 @@ impl<T: Transport> Client<T> {
             InkItem {
                 shape: InkShape::Text { x: x_text, y: 22.0, text: text.to_string() },
                 color: color.clone(),
+                width: None,
             },
             InkItem {
                 shape: InkShape::Circle { cx: (w as f64) - 28.0, cy: 30.0, r: 9.0 },
                 color,
+                width: None,
             },
         ]
     }
 
     fn render_ink(&mut self) -> Result<bool, String> {
-        let mut items: Vec<InkItem> = self.ink.iter().map(|(i, _)| i.clone()).collect();
+        let mut items: Vec<InkItem> = self.ink.iter().map(|d| d.item.clone()).collect();
         items.extend(self.status_items());
         match self.b.overlay.as_mut() {
             Some(o) => {
@@ -295,7 +363,7 @@ impl<T: Transport> Client<T> {
     fn expire_ink(&mut self) -> Result<bool, String> {
         let now = Instant::now();
         let before = self.ink.len();
-        self.ink.retain(|(_, until)| until.map_or(true, |u| u > now));
+        self.ink.retain(|d| d.until.map_or(true, |u| u > now));
         if self.ink.len() != before {
             self.render_ink()?;
             return Ok(true);
@@ -337,40 +405,312 @@ impl<T: Transport> Client<T> {
             _ => return Ok(()),
         };
         let ttl = i.ttl_ms.map(Duration::from_millis).unwrap_or(INK_DRAW_DEFAULT_TTL);
-        self.add_ink(InkItem { shape, color: i.color.clone() }, Some(Instant::now() + ttl))?;
+        self.add_ink(
+            InkItem {
+                shape,
+                color: i.color.clone(),
+                width: None,
+            },
+            Some(Instant::now() + ttl),
+        )?;
         Ok(())
     }
 
-    /// A v1 ink command line. Returns the wire result.
-    fn run_ink(&mut self, shape: &InkLine) -> Result<Value, String> {
-        match shape {
-            InkLine::Clear => {
+    /// A draw line (the full grammar). Returns the wire result: `via`
+    /// `overlay` when something was drawn, `noop` without an overlay.
+    fn run_draw(&mut self, spec: &DrawSpec) -> Result<Value, String> {
+        let drawn = self.b.overlay.is_some();
+        let via = || {
+            json!({ "via": if drawn { "overlay" } else { "noop" } })
+        };
+        if !drawn {
+            return Ok(via());
+        }
+        match spec.shape {
+            DrawShape::Clear => {
+                let ids: Vec<String> = self.ink.iter().filter_map(|d| d.id.clone()).collect();
                 self.clear_ink()?;
-                return Ok(json!({ "via": if self.b.overlay.is_some() { "overlay" } else { "noop" } }));
+                if !ids.is_empty() {
+                    self.send_draw_event("cleared", ids)?;
+                }
+                return Ok(via());
             }
-            InkLine::Circle { x, y, r } => self.add_ink(
-                InkItem {
-                    shape: InkShape::Circle { cx: *x, cy: *y, r: *r },
-                    color: None,
-                },
-                Some(Instant::now() + COMMAND_INK_TTL),
-            ),
-            InkLine::Arrow { x1, y1, x2, y2 } => self.add_ink(
-                InkItem {
-                    shape: InkShape::Arrow { x1: *x1, y1: *y1, x2: *x2, y2: *y2 },
-                    color: None,
-                },
-                Some(Instant::now() + COMMAND_INK_TTL),
-            ),
-            InkLine::Rect { x, y, w, h } => self.add_ink(
-                InkItem {
-                    shape: InkShape::Rect { x: *x, y: *y, w: *w, h: *h },
-                    color: None,
-                },
-                Some(Instant::now() + COMMAND_INK_TTL),
-            ),
-        }?;
-        Ok(json!({ "via": if self.b.overlay.is_some() { "overlay" } else { "noop" } }))
+            DrawShape::Erase => {
+                let mut removed: Vec<String> = Vec::new();
+                match &spec.id {
+                    Some(id) => {
+                        let before = self.ink.len();
+                        self.ink.retain(|d| d.id.as_deref() != Some(id.as_str()));
+                        if self.ink.len() < before {
+                            removed.push(id.clone());
+                        }
+                    }
+                    None => {
+                        let (x, y, w, h) = (
+                            spec.nums[0] as f64,
+                            spec.nums[1] as f64,
+                            spec.nums[2] as f64,
+                            spec.nums[3] as f64,
+                        );
+                        self.ink.retain(|d| {
+                            let hit = ink_touches(&d.item.shape, x, y, w, h);
+                            if hit && let Some(id) = &d.id {
+                                removed.push(id.clone());
+                            }
+                            !hit
+                        });
+                    }
+                }
+                self.render_ink()?;
+                if !removed.is_empty() {
+                    self.send_draw_event("cleared", removed)?;
+                }
+                return Ok(via());
+            }
+            _ => {}
+        }
+        let items = self.compose_draw(spec)?;
+        let kept = spec.keep || spec.shape == DrawShape::Answer;
+        if kept && self.ink.iter().filter(|d| d.until.is_none()).count() >= draw::limits::MAX_KEPT {
+            return Err(format!(
+                "draw_limit: {} drawings are kept; erase one first",
+                draw::limits::MAX_KEPT
+            ));
+        }
+        let until = if kept { None } else {
+            Some(Instant::now() + DRAW_LIFE)
+        };
+        self.add_drawings(items, spec.id.clone(), until)?;
+        Ok(via())
+    }
+
+    /// Tell the brain the user's drawings went away (draw.event, `by`
+    /// `client`), so its planner stops referring to them.
+    fn send_draw_event(&mut self, kind: &str, ids: Vec<String>) -> Result<(), String> {
+        let ids: Vec<String> = ids.into_iter().take(32).collect();
+        self.send(
+            ev::DRAW_EVENT,
+            &json!({ "kind": kind, "ids": ids, "by": "client" }),
+        )
+    }
+
+    /// The frame of element `#N` from the newest table, in frame pixels.
+    fn element_frame(&self, n: u32) -> Option<[f64; 4]> {
+        let (_, table) = self.tables.back()?;
+        table
+            .iter()
+            .find(|e| e.n == Some(n))
+            .map(|e| [e.x as f64, e.y as f64, e.w as f64, e.h as f64])
+    }
+
+    /// The overlay items one draw line stands for. Coordinates are frame
+    /// pixels; `#N` shapes follow the element's frame (a box hugs it with a
+    /// small margin, text sits beside it). Text shapes become a wash plus one
+    /// text item per line; step becomes a numbered circle; pen and marker
+    /// become polylines drawn at once (the pace is a macOS nicety).
+    fn compose_draw(&self, spec: &DrawSpec) -> Result<Vec<InkItem>, String> {
+        let num = |i: usize| -> Result<f64, String> {
+            spec.nums
+                .get(i)
+                .map(|v| *v as f64)
+                .ok_or_else(|| "missing coordinate".to_string())
+        };
+        let mk = |shape: InkShape, color: Option<String>, width: Option<f64>| InkItem {
+            shape,
+            color,
+            width,
+        };
+        let color = spec.color.clone();
+        let width = spec.width;
+        let text = spec.text.clone();
+        let ef = match spec.element {
+            Some(n) => {
+                self.element_frame(n)
+                    .ok_or_else(|| format!("no element #{n} in the table"))?
+            }
+            None => [0.0, 0.0, 0.0, 0.0],
+        };
+        let el = spec.element.is_some();
+        match spec.shape {
+            DrawShape::Box | DrawShape::Highlight => {
+                let (x, y, w, h) = if el {
+                    (ef[0] - 4.0, ef[1] - 4.0, ef[2] + 8.0, ef[3] + 8.0)
+                } else {
+                    (num(0)?, num(1)?, num(2)?, num(3)?)
+                };
+                let mut items = vec![mk(InkShape::Rect { x, y, w, h }, color.clone(), width)];
+                if let Some(t) = &text {
+                    items.push(mk(
+                        InkShape::Text { x: x + 2.0, y: y - 6.0, text: t.clone() },
+                        color,
+                        None,
+                    ));
+                }
+                Ok(items)
+            }
+            DrawShape::Circle => {
+                let (cx, cy, r) = if el {
+                    (
+                        ef[0] + ef[2] / 2.0,
+                        ef[1] + ef[3] / 2.0,
+                        ef[2].max(ef[3]) / 2.0 + 8.0,
+                    )
+                } else {
+                    (num(0)?, num(1)?, num(2)?)
+                };
+                Ok(vec![mk(InkShape::Circle { cx, cy, r }, color, width)])
+            }
+            DrawShape::Ellipse => {
+                let (x, y, w, h) = if el {
+                    (ef[0] - 4.0, ef[1] - 4.0, ef[2] + 8.0, ef[3] + 8.0)
+                } else {
+                    (num(0)?, num(1)?, num(2)?, num(3)?)
+                };
+                Ok(vec![mk(InkShape::Ellipse { x, y, w, h }, color, width)])
+            }
+            DrawShape::Line => {
+                let (x1, y1, x2, y2) = (num(0)?, num(1)?, num(2)?, num(3)?);
+                Ok(vec![mk(InkShape::Line { x1, y1, x2, y2 }, color, width)])
+            }
+            DrawShape::Arrow => {
+                let (x1, y1, x2, y2) = if el {
+                    (ef[0] - 90.0, ef[1] + ef[3] / 2.0, ef[0] - 6.0, ef[1] + ef[3] / 2.0)
+                } else {
+                    (num(0)?, num(1)?, num(2)?, num(3)?)
+                };
+                let mut items = vec![mk(InkShape::Arrow { x1, y1, x2, y2 }, color.clone(), width)];
+                if let Some(t) = &text {
+                    items.push(mk(
+                        InkShape::Text {
+                            x: (x1 + x2) / 2.0,
+                            y: (y1 + y2) / 2.0 - 8.0,
+                            text: t.clone(),
+                        },
+                        color,
+                        None,
+                    ));
+                }
+                Ok(items)
+            }
+            DrawShape::Stroke => {
+                let points: Vec<[f64; 2]> = spec
+                    .nums
+                    .chunks(2)
+                    .map(|c| [c[0] as f64, c[1] as f64])
+                    .collect();
+                Ok(vec![mk(InkShape::Polyline { points }, color, width)])
+            }
+            DrawShape::Step => {
+                let (cx, cy) = if el {
+                    (ef[0] + ef[2] + 24.0, ef[1] + ef[3] / 2.0)
+                } else {
+                    (num(0)?, num(1)?)
+                };
+                let k = spec.step.unwrap_or(1).to_string();
+                let mut items = vec![mk(
+                    InkShape::Circle { cx, cy, r: 14.0 },
+                    color.clone(),
+                    Some(3.0),
+                )];
+                items.push(mk(
+                    InkShape::Text { x: cx - 4.0, y: cy + 5.0, text: k },
+                    color.clone(),
+                    None,
+                ));
+                if let Some(t) = &text {
+                    items.push(mk(
+                        InkShape::Text { x: cx + 20.0, y: cy + 5.0, text: t.clone() },
+                        color,
+                        None,
+                    ));
+                }
+                Ok(items)
+            }
+            DrawShape::Label => {
+                let (x, y) = if el {
+                    (ef[0] + ef[2] + 12.0, ef[1] + ef[3] / 2.0 + 6.0)
+                } else {
+                    (num(0)?, num(1)?)
+                };
+                Ok(vec![mk(
+                    InkShape::Text { x, y, text: text.unwrap_or_default() },
+                    color,
+                    None,
+                )])
+            }
+            DrawShape::Card | DrawShape::Answer => {
+                let t = text.clone().ok_or_else(|| "needs text".to_string())?;
+                let (x, y) = if el {
+                    (ef[0] + ef[2] + 12.0, ef[1] + 12.0)
+                } else if spec.nums.len() == 2 {
+                    (num(0)?, num(1)?)
+                } else {
+                    // No position: bottom-centre-ish of the current frame.
+                    let [fw, fh] = self.ink_frame;
+                    if fw > 0 && fh > 0 {
+                        ((fw as f64) * 0.3, (fh as f64) * 0.6)
+                    } else {
+                        (40.0, 40.0)
+                    }
+                };
+                let lines: Vec<&str> = t.split('\n').collect();
+                let longest = lines
+                    .iter()
+                    .map(|l| l.chars().count())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f64;
+                let room = (self.ink_frame[0] as f64 - x - 8.0).max(80.0);
+                let cw = (longest * 8.0 + 16.0).min(room);
+                let ch = lines.len() as f64 * 20.0 + 12.0;
+                let mut items = vec![mk(
+                    InkShape::Rect { x: x - 8.0, y: y - 8.0, w: cw, h: ch },
+                    color.clone(),
+                    None,
+                )];
+                for (i, l) in lines.iter().enumerate() {
+                    items.push(mk(
+                        InkShape::Text {
+                            x,
+                            y: y + 12.0 + i as f64 * 20.0,
+                            text: l.to_string(),
+                        },
+                        color.clone(),
+                        None,
+                    ));
+                }
+                Ok(items)
+            }
+            DrawShape::Text => {
+                let (x, y) = (num(0)?, num(1)?);
+                Ok(vec![mk(
+                    InkShape::Text { x, y, text: text.unwrap_or_default() },
+                    color,
+                    None,
+                )])
+            }
+            DrawShape::Pen | DrawShape::Marker => {
+                // X Y then relative moves DX DY: absolute points as we walk.
+                let mut px = num(0)?;
+                let mut py = num(1)?;
+                let mut points = vec![[px, py]];
+                let mut rest = spec.nums.iter().skip(2);
+                while let (Some(dx), Some(dy)) = (rest.next(), rest.next()) {
+                    px += *dx as f64;
+                    py += *dy as f64;
+                    points.push([px, py]);
+                }
+                let marker = spec.shape == DrawShape::Marker;
+                let mcolor = match (color, marker) {
+                    (Some(c), _) => Some(c),
+                    (None, true) => Some("#FFD60A66".to_string()), // highlighter yellow
+                    (None, false) => None,
+                };
+                let mwidth = width.or(marker.then_some(12.0));
+                Ok(vec![mk(InkShape::Polyline { points }, mcolor, mwidth)])
+            }
+            DrawShape::Erase | DrawShape::Clear => Ok(Vec::new()),
+        }
     }
 
     pub fn now(&self) -> f64 {
@@ -405,6 +745,10 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.b.overlay.is_some() {
+            capabilities.push("draw".to_string()); // this client draws the full grammar
+        }
+        eprintln!("freefall: session.create capabilities {capabilities:?}");
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -736,10 +1080,11 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
-        // Phase 4: a v1 ink line draws on the overlay; it posts no input and
+        // Phase 4: a draw line draws on the overlay; it posts no input and
         // passes no mode gate (a drawing is not an action), in every mode.
-        if let Line::Ink { shape } = &line {
-            return self.run_ink(shape);
+        if let Line::Draw(spec) = &line {
+            eprintln!("freefall: draw line {:?} -> {:?}", c.line, spec.shape);
+            return self.run_draw(spec);
         }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));

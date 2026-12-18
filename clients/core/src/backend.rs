@@ -83,23 +83,32 @@ pub trait Input {
     }
 }
 
-/// One drawing on the screen overlay (Phase 4). Coordinates are pixels of
-/// the screenshot frame `frame_size` says; the overlay backend scales them
-/// to its own window. `text` is set only for the `text` shape.
+/// One drawing on the screen overlay (Phase 4 + the full draw grammar).
+/// Coordinates are pixels of the screenshot frame `frame_size` says; the
+/// overlay backend scales them to its own window. `text` is set only for
+/// the `text` shape.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InkShape {
     Circle { cx: f64, cy: f64, r: f64 },
     Rect { x: f64, y: f64, w: f64, h: f64 },
+    /// An axis-aligned ellipse outline in a box.
+    Ellipse { x: f64, y: f64, w: f64, h: f64 },
+    /// A straight segment without an arrow head.
+    Line { x1: f64, y1: f64, x2: f64, y2: f64 },
+    /// A smoothed polyline (stroke, pen and marker ink).
+    Polyline { points: Vec<[f64; 2]> },
     Arrow { x1: f64, y1: f64, x2: f64, y2: f64 },
     Text { x: f64, y: f64, text: String },
 }
 
 /// A drawing plus its optional colour (a `#RRGGBB[AA]` hex string or a name
-/// from the brain's palette; None picks the backend's default).
+/// from the brain's palette; None picks the backend's default) and its
+/// optional outline width in frame pixels (`width=` on the draw line).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InkItem {
     pub shape: InkShape,
     pub color: Option<String>,
+    pub width: Option<f64>,
 }
 
 /// The click-through drawing surface (Phase 4, docs/draw.md v1 subset).

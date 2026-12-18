@@ -239,28 +239,58 @@ impl Argb {
 }
 
 /// Paint one drawing (frame pixels) onto `argb`, scaled by `sx`/`sy`.
-pub fn paint(argb: &mut Argb, item: &InkItem, frame_size: [u32; 2], sx: f64, sy: f64) {
+pub fn paint(argb: &mut Argb, item: &InkItem, _frame_size: [u32; 2], sx: f64, sy: f64) {
     let color = parse_color(item.color.as_deref());
-    let (fw, fh) = (frame_size[0].max(1) as f64, frame_size[1].max(1) as f64);
     // `sx`/`sy` already carry the frame-to-window scale; dividing by the
     // frame size again landed shapes at the square of the offset whenever
     // the frame was smaller than the screen (e.g. --max-width).
     let map = |x: f64, y: f64| (x * sx, y * sy);
+    // The outline width in window pixels: `width=` from the draw line, else
+    // the default, scaled like every other distance.
+    let lw = item.width.unwrap_or(LINE_WIDTH).max(1.0) * ((sx + sy) / 2.0);
     match &item.shape {
         InkShape::Circle { cx, cy, r } => {
             let (x, y) = map(*cx, *cy);
             let rr = r * sx;
-            argb.circle(x, y, rr.max(1.0), LINE_WIDTH, color);
+            argb.circle(x, y, rr.max(1.0), lw, color);
+        }
+        InkShape::Ellipse { x, y, w, h } => {
+            let (cx, cy) = map(*x + *w / 2.0, *y + *h / 2.0);
+            let (a, b) = ((*w / 2.0) * sx, (*h / 2.0) * sy);
+            // A parametric ellipse stamped with the same discs as a circle.
+            let steps = (2.0 * std::f64::consts::PI * (a.max(b))).ceil().max(24.0) as usize;
+            let mut px = cx + a;
+            let mut py = cy;
+            for s in 1..=steps {
+                let t = 2.0 * std::f64::consts::PI * s as f64 / steps as f64;
+                let nx = cx + a * t.cos();
+                let ny = cy + b * t.sin();
+                argb.line(px, py, nx, ny, lw, color);
+                px = nx;
+                py = ny;
+            }
         }
         InkShape::Rect { x, y, w, h } => {
             let (x0, y0) = map(*x, *y);
             let (x1, y1) = map(*x + *w, *y + *h);
             argb.wash(x0, y0, x1 - x0, y1 - y0, color);
         }
+        InkShape::Line { x1, y1, x2, y2 } => {
+            let (ax, ay) = map(*x1, *y1);
+            let (bx, by) = map(*x2, *y2);
+            argb.line(ax, ay, bx, by, lw, color);
+        }
+        InkShape::Polyline { points } => {
+            for w in points.windows(2) {
+                let (ax, ay) = map(w[0][0], w[0][1]);
+                let (bx, by) = map(w[1][0], w[1][1]);
+                argb.line(ax, ay, bx, by, lw, color);
+            }
+        }
         InkShape::Arrow { x1, y1, x2, y2 } => {
             let (ax, ay) = map(*x1, *y1);
             let (bx, by) = map(*x2, *y2);
-            argb.arrow(ax, ay, bx, by, LINE_WIDTH, color);
+            argb.arrow(ax, ay, bx, by, lw, color);
         }
         InkShape::Text { .. } => {
             // Text goes through the server's font after the upload; nothing here.
@@ -537,6 +567,7 @@ mod tests {
                 h: 10.0,
             },
             color: None,
+            width: None,
         };
         // `render` passes the frame-to-window scale (128/64 = 2 here).
         paint(&mut a, &item, [64, 40], 2.0, 2.0);
@@ -558,6 +589,7 @@ mod tests {
                 r: 6.0,
             },
             color: Some("#f2a93b".to_string()),
+            width: None,
         };
         paint(&mut a, &item, [64, 64], 1.0, 1.0);
         // The ring must paint pixels around the centre, not vanish.
@@ -568,6 +600,49 @@ mod tests {
             .chain(a.px[14 * 64 + 34..14 * 64 + 46].iter())
             .any(|&p| p & 0x00ff_ffff != 0);
         assert!(near_centre, "the circle outline drew off the diagonal");
+    }
+
+    #[test]
+    fn ellipse_line_and_polyline_paint() {
+        let mut a = argb();
+        let item = InkItem {
+            shape: InkShape::Ellipse {
+                x: 10.0,
+                y: 10.0,
+                w: 40.0,
+                h: 20.0,
+            },
+            color: None,
+            width: None,
+        };
+        paint(&mut a, &item, [64, 64], 1.0, 1.0);
+        assert!(a.px.iter().any(|&p| p != 0), "the ellipse drew");
+        let mut b = argb();
+        let item = InkItem {
+            shape: InkShape::Line {
+                x1: 4.0,
+                y1: 30.0,
+                x2: 60.0,
+                y2: 30.0,
+            },
+            color: None,
+            width: Some(2.0),
+        };
+        paint(&mut b, &item, [64, 64], 1.0, 1.0);
+        assert!(b.px.iter().any(|&p| p != 0), "the line drew");
+        let mut c = argb();
+        let item = InkItem {
+            shape: InkShape::Polyline {
+                points: vec![[5.0, 5.0], [20.0, 30.0], [40.0, 10.0]],
+            },
+            color: Some("#FFD60A66".to_string()),
+            width: Some(6.0),
+        };
+        paint(&mut c, &item, [64, 64], 1.0, 1.0);
+        assert!(
+            c.px.iter().any(|&p| (p >> 24) & 0xff > 0),
+            "the marker ink drew"
+        );
     }
 
     #[test]

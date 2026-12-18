@@ -15,11 +15,12 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Draw lines (box, circle, ellipse, line, arrow, stroke, step, label, card,
+//! text, pen, marker, erase, clear, answer and their options) are the full
+//! grammar in [`crate::draw`], `x-draw` in protocol/freefall-protocol.v1.json.
+//! A client whose backend carries an overlay sends the `draw` capability and
+//! gets those lines; without it the brain sends only `point` and the v1 ink
+//! subset, which parses through the same path. Windows has no overlay yet.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -90,22 +91,9 @@ pub enum Line {
     NoInput {
         verb: String,
     },
-    /// A v1 ink line (Phase 4): a drawing on the client's overlay, or `clear`.
-    Ink {
-        shape: InkLine,
-    },
-}
-
-/// The v1 drawing grammar a client without the `draw` capability still
-/// receives (docs/draw.md `LEGACY_KEYS`): circle, arrow, highlight/box and
-/// clear, with or without the `ink` prefix. Coordinates are screenshot
-/// pixels like every other line.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum InkLine {
-    Circle { x: f64, y: f64, r: f64 },
-    Arrow { x1: f64, y1: f64, x2: f64, y2: f64 },
-    Rect { x: f64, y: f64, w: f64, h: f64 },
-    Clear,
+    /// A draw line (Phase 4 + the full grammar): a drawing on the client's
+    /// overlay, `erase` or `clear`. Never posts input, in every mode.
+    Draw(crate::draw::DrawSpec),
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -130,30 +118,17 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Ink { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw { .. })
     }
 }
 
-/// `ink <shape> …` and the bare v1 shape verbs.
-fn ink_shape(verb: &str, toks: &mut dyn Iterator<Item = &str>) -> Result<Line, String> {
-    let f = |t: Option<&str>| int(t).map(|v| v as f64);
-    Ok(match verb {
-        "clear" => Line::Ink { shape: InkLine::Clear },
-        "circle" => Line::Ink {
-            shape: InkLine::Circle { x: f(toks.next())?, y: f(toks.next())?, r: f(toks.next())? },
-        },
-        "arrow" => Line::Ink {
-            shape: InkLine::Arrow {
-                x1: f(toks.next())?,
-                y1: f(toks.next())?,
-                x2: f(toks.next())?,
-                y2: f(toks.next())?,
-            },
-        },
-        "highlight" | "box" | "rect" | "rectangle" => Line::Ink {
-            shape: InkLine::Rect { x: f(toks.next())?, y: f(toks.next())?, w: f(toks.next())?, h: f(toks.next())? },
-        },
-        other => return Err(format!("ink needs a shape: circle, arrow, highlight, clear (got {other:?})")),
+/// `ink <shape> …`, a draw verb, or an alias of one: the full grammar in
+/// [`crate::draw`]. `None` (prose such as "Label the field") becomes a
+/// no-op the brain acknowledges, never an error the model has to repair.
+fn draw_line(verb: &str, rest: &str) -> Result<Line, String> {
+    crate::draw::parse(verb, rest).map(|spec| {
+        spec.map(Line::Draw)
+            .unwrap_or(Line::NoInput { verb: verb.to_string() })
     })
 }
 
@@ -167,6 +142,10 @@ fn tokens(rest: &str) -> impl Iterator<Item = &str> {
 /// Python and Swift parsers. No exponents.
 fn int(tok: Option<&str>) -> Result<i64, String> {
     let t = tok.ok_or("missing number")?;
+    number(t)
+}
+
+pub(crate) fn number(t: &str) -> Result<i64, String> {
     let unsigned = t.strip_prefix('-').unwrap_or(t);
     let (whole, part) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
     if [whole, part]
@@ -197,14 +176,14 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn is_quoted(s: &str) -> bool {
+pub(crate) fn is_quoted(s: &str) -> bool {
     s.len() >= 2 && s.starts_with(['"', '\'']) && s.chars().next() == s.chars().last()
 }
 
 /// The text of a line: quoted (`"` or `'`, with `\\ \" \' \n \t` escapes) or as
 /// written. An unknown escape stays as it is, so the client types exactly the
 /// text the brain checked.
-fn unquote(s: &str) -> Result<String, String> {
+pub(crate) fn unquote(s: &str) -> Result<String, String> {
     let s = s.trim();
     let Some(quote) = s.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
         return Ok(s.into());
@@ -375,9 +354,21 @@ pub fn parse(line: &str) -> Result<Line, String> {
             Line::Open { target }
         }
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
-        "ink" => ink_shape(toks.next().ok_or("ink needs a shape: circle, arrow, highlight, clear")?, &mut toks)?,
-        "circle" | "arrow" | "highlight" | "box" | "clear" => ink_shape(&verb, &mut toks)?,
+        "ink" => {
+            // `ink <shape> …`: the shape verb follows the prefix.
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+                .unwrap_or(rest.len());
+            let (inner, inner_rest) = rest.split_at(end);
+            let inner = inner.to_ascii_lowercase();
+            if crate::draw::DrawShape::is_draw_verb(&inner) {
+                draw_line(&inner, inner_rest.trim())?
+            } else {
+                return Err(format!("ink needs a draw shape (got {inner:?})"));
+            }
+        }
         "" => return Err("empty line".into()),
+        other if crate::draw::DrawShape::is_draw_verb(other) => draw_line(other, rest)?,
         other => return Err(format!("unknown verb {other}")),
     })
 }
@@ -515,6 +506,41 @@ mod tests {
             }
         );
         assert!(open.posts_input(), "open acts, so the mode gate applies");
+    }
+
+    #[test]
+    fn draw_lines_parse_to_draw_variants() {
+        use crate::draw::DrawShape;
+        match parse("circle 1 2 3").unwrap() {
+            Line::Draw(s) => {
+                assert_eq!(s.shape, DrawShape::Circle);
+                assert_eq!(s.nums, vec![1, 2, 3]);
+                assert!(!s.keep);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse("ink arrow 1 2 3 4").unwrap() {
+            Line::Draw(s) => assert_eq!(s.shape, DrawShape::Arrow),
+            other => panic!("{other:?}"),
+        }
+        match parse("oval 1 2 3 4").unwrap() {
+            Line::Draw(s) => {
+                assert_eq!(s.shape, DrawShape::Ellipse);
+                assert!(!s.straight);
+            }
+            other => panic!("{other:?}"),
+        }
+        // `straight` is an arrow option; anywhere else it is unknown.
+        assert!(parse("oval 1 2 3 4 straight").is_err());
+        // Prose that starts with a draw word is a no-op, not an error.
+        assert!(matches!(
+            parse("label the search field").unwrap(),
+            Line::NoInput { .. }
+        ));
+        // Malformed draw lines still error.
+        assert!(parse("circle 1 2").is_err());
+        assert!(parse("circle 1 2 3 color=chartreuse").is_err());
+        assert!(!parse("circle 1 2 3").unwrap().posts_input());
     }
 
     #[test]

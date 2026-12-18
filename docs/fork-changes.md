@@ -384,16 +384,52 @@ the pre-fork audit and its GO decision are in
       Verified live: the amber badge appears during planning, turns green
       when drive commands flow, and clears at task end.
 
+16. **The full draw grammar on the Linux client** — the plan's last
+    optional milestone: the client now sends the `draw` capability, so the
+    brain's planner gets the whole `x-draw` grammar instead of the v1 ink
+    subset (`src/freefall/draw.py`, `x-draw` in the protocol spec).
+    - `clients/core/src/draw.rs` (new): a mirror of the Swift `DrawParser`
+      and the Python grammar — every verb (box, highlight, circle, ellipse,
+      line, arrow, stroke, step, label, card, text, pen, marker, erase,
+      clear, answer), the aliases (`rect`, `oval`, `polyline`,
+      `highlighter`, `badge`, `eraser`, `callout`), the options (`@id`,
+      `color=`, `keep`, `icon=`, `width=`, `speed=`, `straight`), the
+      limits (label 120, card 600, answer 4000, 48 stroke points, 64 ink
+      moves, width 1–24, alpha floor 0x40), link stripping and the
+      secret-asking refusal. Prose that starts with a draw word
+      ("Label the field") is a no-op, never an error.
+    - `clients/core/src/lines.rs`: `Line::Ink`/`InkLine` are gone; every
+      draw verb (and the `ink` prefix) parses through the new module.
+    - `clients/core/src/session.rs`: `session.create` gains `draw` when the
+      backend carries an overlay. `run_draw` composes each line into
+      overlay items (a card is a wash plus text lines; a step is a numbered
+      circle; pen/marker become polylines drawn at once — the pace is a
+      macOS nicety), tracks `@id` groups (a later line replaces the whole
+      group), `keep` (until erased; at most 8, `draw_limit` beyond),
+      `erase @id` / `erase X Y W H`, and tells the brain via `draw.event`
+      (`cleared`, `by: client`). `#N` shapes follow the element's frame
+      from the newest table. Drawings live 6 s (`limits::LIFE_SECS`) unless
+      kept; an answer card never fades.
+    - `clients/core/src/backend.rs` + `clients/linux/src/overlay.rs`:
+      `InkShape` gains `Ellipse`, `Line` and `Polyline`; `InkItem` gains
+      `width` (`width=` support).
+    - Simplifications vs macOS: ink and strokes appear at once (no paced
+      animation), arrows are always straight, icons are parsed but not
+      drawn, one Esc does not clear drawings (Esc twice still stops), and
+      the overlay is not composited into the frames (`draw.visible` is not
+      claimed), so the model cannot see its own marks.
+    - Verified live: the planner sent `circle 640 360 60`, the client drew
+      the ring over the desktop and it faded after its life.
+
 ## Not changed yet (plan milestones ahead)
 
 - Phase 3 remainder: the X11 re-check (drive works on this Wayland
   session; X11 still uses Esc-twice stop).
 - The stop shortcut's KDE key assignment (moot while the tray/chat stop
   is the sanctioned stop; `FREEFALL_STOP_TRIGGER` if ever needed).
-- The full draw grammar beyond the v1 subset (`label`, `card`, `step`,
-  `pen`/`marker`, `answer`, `@id`/`keep` options, `draw.event` feedback):
-  the client does not send the `draw` capability yet, so the brain only
-  sends the legacy subset; the overlay could grow the rest.
+- Draw-grammar refinements left by item 16: paced ink animation,
+  curved arrows, icons, one-Esc-clears-drawings, and `draw.visible`
+  (compositing the overlay into the frames so the model sees its marks).
 - Phase 6 remainder: the optional DeepSeek planner (note: the local
   `deepseek-v4.1-flash` is text-only). The model comparison itself is done:
   see `BENCHMARKS.md` ("Live drive benchmarks on the Fantum machine") —
