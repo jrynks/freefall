@@ -265,6 +265,106 @@ fn the_status_badge_tracks_thinking_and_working_and_clears_at_task_end() {
 }
 
 #[test]
+fn an_overlay_client_declares_the_draw_capability() {
+    // The full draw grammar goes to clients whose backend carries an
+    // overlay; the fakes do, so session.create must say `draw`.
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(
+        ClientConfig::new("freefall-linux/0.1"),
+        client_end,
+        fakes::backends(None).0,
+    );
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    let caps: Vec<String> = create["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(caps.contains(&"draw".to_string()), "{caps:?}");
+}
+
+#[test]
+fn the_full_draw_grammar_draws_replaces_erases_and_clears() {
+    // The full grammar on the overlay: groups under an @id replace as one,
+    // erase and clear tell the brain (draw.event), an answer card is a
+    // kept wash plus text, and no line posts input.
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let ov = h.overlay.as_ref().expect("the fakes carry an overlay");
+
+    // A box with a label is a wash plus a text item under one @id.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d1", "line": "box 100 200 300 50 \"Click here\" @b1", "frame_seq": 1}]),
+    );
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{r:?}");
+    let (items, _) = ov.renders.borrow().last().unwrap().clone();
+    // The box's two items plus the working badge the Commands event raised.
+    assert_eq!(items.len(), 4, "{items:?}");
+
+    // A later line with the same @id replaces the whole group.
+    command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d2", "line": "circle 50 50 20 @b1 color=red keep", "frame_seq": 1}]),
+    );
+    let (items, _) = ov.renders.borrow().last().unwrap().clone();
+    assert_eq!(items.len(), 3, "the old group was replaced: {items:?}");
+    let circle = items
+        .iter()
+        .find_map(|i| match &i.shape {
+            freefall_client_core::backend::InkShape::Circle { .. } if i.color.is_some() => Some(i),
+            _ => None,
+        })
+        .expect("the kept red circle");
+    assert_eq!(
+        circle.shape,
+        freefall_client_core::backend::InkShape::Circle { cx: 50.0, cy: 50.0, r: 20.0 }
+    );
+    assert_eq!(circle.color.as_deref(), Some("red"));
+
+    // `erase @b1` removes it and the brain hears about it (draw.event),
+    // before the batch's results.
+    brain.say(
+        ev::COMMANDS,
+        json!({"cmds": [{"cmd_id": "d3", "line": "erase @b1", "frame_seq": 1}]}),
+    );
+    c.pump(T).unwrap();
+    let e = brain.expect(ev::DRAW_EVENT);
+    assert_eq!(e["kind"], json!("cleared"));
+    assert_eq!(e["by"], json!("client"));
+    assert_eq!(e["ids"], json!(["b1"]));
+    let results = brain.expect(ev::COMMAND_RESULTS)["results"].clone();
+    assert_eq!(results[0]["ok"], true, "{results:?}");
+
+    // An answer card with no position is a kept wash plus its text lines.
+    command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d4", "line": "answer \"Done: the button is circled\"", "frame_seq": 1}]),
+    );
+    let (items, _) = ov.renders.borrow().last().unwrap().clone();
+    assert!(items.len() >= 2, "a card is a wash plus text: {items:?}");
+
+    // `clear` empties the overlay.
+    command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d5", "line": "clear", "frame_seq": 1}]),
+    );
+    assert_eq!(*ov.clears.borrow(), 1);
+    assert!(h.posted.borrow().is_empty(), "drawing posts no input");
+}
+
+#[test]
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());
